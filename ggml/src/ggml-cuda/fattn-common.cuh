@@ -1471,12 +1471,12 @@ void launch_fattn(
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
 
-    // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
-    int32_t n_kv_max = 0;
-
     // rows of K/V that the kernel reads, for the conversion to f16: all of them if nullptr
     const int32_t * conv_rows   = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
     int64_t         n_conv_rows = kv_rows ? ggml_nelements(kv_rows) : 0;
+
+    // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
+    int32_t n_kv_max = 0;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
