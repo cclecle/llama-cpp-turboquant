@@ -357,7 +357,7 @@ static void launch_mm_ids_helper(
     if constexpr (n_expert_used_template != 0) {
         constexpr int nwaves = 8;
         const size_t nbytes_waves = n_tokens * sizeof(mm_ids_helper_store);
-        if (waves_enabled && n_tokens >= 64*nwaves && nbytes_waves <= smpbo && warp_size == ggml_cuda_get_physical_warp_size()) {
+        if (waves_enabled && n_tokens >= 64*nwaves && nbytes_waves <= smpbo) {
             CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper_waves<n_expert_used_template, nwaves>), smpbo);
             const dim3 block_size_waves(warp_size, nwaves, 1);
             mm_ids_helper_waves<n_expert_used_template, nwaves><<<num_blocks, block_size_waves, nbytes_waves, stream>>>
