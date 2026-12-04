@@ -1,0 +1,147 @@
+q35: 197 steps, 2.6 tok/step, 55.70 ms/step wall, 2075 kernels/step, GPU 36.86 ms/step
+fn: 163 steps, 3.1 tok/step, 52.59 ms/step wall, 2940 kernels/step, GPU 26.99 ms/step
+kernel                                                                                                                         q35                  fn
+mul_mat_vec_q_moe<(ggml_type)13, 2, true>                                                                         33.1x     7987us                   -
+mul_mat_vec_q<(ggml_type)8, 4, false, false, false>                                                               18.2x      507us   297.7x     4756us
+k_moe_cache_fill                                                                                                  51.2x     4561us    46.5x      659us
+mul_mat_vec_q_moe<(ggml_type)14, 2, false>                                                                        32.4x     4492us                   -
+ncclDevKernel_Generic_4                                                                                          102.4x     3050us   102.2x     2661us
+mul_mat_vec_q_moe<(ggml_type)21, 2, true>                                                                                        -    45.3x     2922us
+mul_mat_vec_q<(ggml_type)8, 1, false, false, false>                                                               82.6x     2126us    40.3x      676us
+mul_mat_vec_q_moe<(ggml_type)20, 2, false>                                                                                       -    41.4x     1616us
+mul_mat_vec_q<(ggml_type)8, 5, false, false, false>                                                               46.1x     1303us                   -
+mul_mat_vec_q<(ggml_type)8, 3, false, false, false>                                                               40.7x     1118us                   -
+mul_mat_vec_q<(ggml_type)8, 2, false, false, false>                                                               37.5x     1013us     1.9x       28us
+mul_mat_vec_q<(ggml_type)13, 1, true, false, false>                                                               18.1x      958us                   -
+mul_mat_q<(ggml_type)21, 16, true, false>                                                                                        -     2.9x      820us
+mul_mat_vec_q<(ggml_type)8, 4, false, false, true>                                                                               -    94.7x      800us
+flash_attn_ext_f16<256, 256, 4, 8, false, false, false>                                                            3.6x      795us                   -
+flash_attn_ext_vec<256, 2, (ggml_type)8, (ggml_type)8, false>                                                      2.3x      792us     0.0x        2us
+mul_mat_vec_k<(ggml_type)14, 64, 1, false>                                                                        17.8x      760us                   -
+flash_attn_ext_f16<256, 256, 1, 16, false, false, false>                                                           6.6x      630us     2.9x      270us
+mul_mat_vec_q<(ggml_type)8, 4, true, false, false>                                                                 4.2x       85us    45.9x      616us
+mul_mat_vec_f<float, float, 4, 1024, false, false>                                                                 4.1x       11us   206.7x      612us
+flash_attn_ext_f16<256, 256, 8, 8, false, false, false>                                                            2.8x      572us                   -
+flash_attn_ext_f16<256, 256, 1, 16, false, false, true>                                                                          -    11.6x      571us
+mul_mat_q<(ggml_type)20, 16, false, false>                                                                                       -     1.3x      559us
+argmax_head_rank<(ggml_type)14>                                                                                                  -     2.9x      538us
+mul_mat_vec_f32_rows<4, 256, 4>                                                                                    4.1x       34us    45.9x      533us
+gated_delta_net_cuda<128, false, true>                                                                            35.8x      529us    34.9x      259us
+argmax_head_rank<(ggml_type)8>                                                                                     2.5x      508us                   -
+mul_mat_vec_q<(ggml_type)14, 4, false, false, false>                                                                             -     1.0x      493us
+rms_norm_f32<1024, true, false>                                                                                  113.8x      443us   112.9x      424us
+rope_multi<true, false, float>                                                                                    30.8x       70us    55.4x      372us
+topk_moe_cuda<512, false>                                                                                                        -    50.6x      355us
+top_k_row<32>                                                                                                                    -    11.9x      311us
+mul_mat_vec_q_moe<(ggml_type)8, 2, false>                                                                          0.7x       97us     4.8x      294us
+mul_mat_vec_q<(ggml_type)8, 5, true, false, false>                                                                10.7x      253us                   -
+mul_mat_vec_f<__hip_bfloat16, float, 4, 256, false, false>                                                         0.2x        1us    23.0x      252us
+concat_non_cont<unsigned int, 0>                                                                                  24.3x      189us    36.8x      252us
+dsv4_hc_pre_f32<true>                                                                                                            -   102.2x      251us
+dsv4_hc_post_f32<false, true>                                                                                                    -   101.2x      249us
+topk_moe_cuda<256, false>                                                                                         51.2x      249us                   -
+sgemm_tn<64>                                                                                                                     -    13.3x      248us
+mul_mat_vec_q<(ggml_type)8, 1, true, false, false>                                                                18.1x      241us     5.8x      115us
+mul_mat_q<(ggml_type)8, 16, false, false>                                                                                        -     3.6x      231us
+quantize_q8_1                                                                                                    142.8x      205us   161.7x      225us
+k_get_rows_float_vec<float>                                                                                       35.8x      180us    35.8x      152us
+k_moe_cache_plan                                                                                                  51.2x      163us    46.5x      174us
+flash_attn_stream_k_fixup_uniform<256, 1, 16>                                                                      6.6x      173us    14.4x      162us
+mul_mat_vec_q<(ggml_type)8, 3, true, false, false>                                                                 9.5x      172us                   -
+flash_attn_tile<256, 256, 4, 4, false>                                                                                           -     1.0x      169us
+flash_attn_ext_f16<256, 256, 8, 8, false, false, true>                                                                           -     0.4x      162us
+mul_mat_q<(ggml_type)8, 64, true, false>                                                                                         -     2.4x      158us
+k_bin_bcast<&(op_add(float, float)), float, float, float, float const*>                                           87.0x      139us   102.9x      155us
+mul_mat_q<(ggml_type)8, 64, false, false>                                                                                        -     7.4x      154us
+qsa_pool_kernel<(ggml_type)8, 4>                                                                                                 -    11.9x      152us
+scale_unary_scale_f32<&(op_silu(float))>                                                                                         -   106.0x      151us
+k_bin_bcast<&(op_mul(float, float)), float, float, float, float const*>                                           75.5x      118us    97.2x      149us
+moe_weighted_reduction_f32                                                                                        51.2x      129us    50.6x      148us
+mul_mat_vec_q<(ggml_type)8, 2, true, false, false>                                                                 8.7x      143us     0.3x        3us
+rms_norm_f32<256, true, false>                                                                                    66.6x      118us    79.3x      139us
+cpy_multi<unsigned int>                                                                                           24.3x       86us    36.8x      135us
+__amd_rocclr_copyBuffer                                                                                           31.0x       95us    49.5x      128us
+top_k_row<64>                                                                                                      2.5x      108us     2.9x      126us
+qsa_expand_kernel<__half>                                                                                                        -    11.9x      125us
+argmax_head_exact<(ggml_type)8>                                                                                    2.5x      124us                   -
+mul_mat_vec_f32_rows<1, 256, 4>                                                                                   15.4x      109us     2.9x       30us
+rms_norm_f32<256, false, false>                                                                                   71.6x      103us    71.6x      105us
+unary_op_kernel<&(op_sigmoid(float)), float>                                                                      87.0x       98us    87.4x       96us
+unary_gated_op_kernel<&(op_sigmoid(float)), float>                                                                15.4x       26us    55.4x       95us
+argmax_head_exact<(ggml_type)14>                                                                                                 -     2.9x       91us
+mul_mat_vec_f32_rows<5, 256, 4>                                                                                   10.5x       90us                   -
+k_bin_bcast<&(op_add(float, float)), float, float, float, float const*, float const*>                             51.2x       85us                   -
+_ZL16k_set_rows_quantIl10block_q8_0Li32ETnPFvPKfPT0_EXadL_ZL23quantize_f32_q8_0_blockS2_PS0_EEEvS2_PKT_S4_llll    30.8x       57us    43.5x       82us
+mul_mat_vec_f32_rows<3, 256, 4>                                                                                    9.3x       76us                   -
+k_get_rows_float<float, float>                                                                                    39.3x       64us    46.4x       74us
+ssm_conv_f32<true, 128ul, 4ul>                                                                                    35.8x       67us    34.9x       73us
+dequantize_block_q8_0_f16<false>                                                                                                 -     2.7x       71us
+mul_mat_vec_f<float, float, 1, 256, false, false>                                                                 23.0x       67us     1.2x        3us
+mul_mat_vec_f32_rows<2, 256, 4>                                                                                    8.5x       66us     0.3x        3us
+unary_gated_op_kernel<&(op_silu(float)), float>                                                                   35.8x       62us     2.9x        7us
+mul_mat_vec_f<float, float, 5, 256, false, false>                                                                 15.7x       59us                   -
+mul_mat_vec_q_moe<(ggml_type)23, 2, true>                                                                                        -     1.0x       58us
+cpy_scalar<&(cpy_1_scalar<float, float>(char const*, char*))>                                                     26.9x       51us    19.8x       42us
+mul_mat_q<(ggml_type)8, 48, false, false>                                                                                        -     2.5x       48us
+mul_mat_vec_f<float, float, 3, 256, false, false>                                                                 13.9x       48us                   -
+fwht_cuda<256>                                                                                                    30.8x       44us    31.6x       46us
+unary_op_kernel<&(op_softplus(float)), float>                                                                     24.3x       29us    35.8x       45us
+flash_attn_mask_to_sparse_indices<8, true>                                                                                       -     0.4x       42us
+mul_mat_vec_f<float, float, 2, 256, false, false>                                                                 12.8x       40us                   -
+quantize_mmq_q8_1<(mmq_q8_1_ds_layout)0, false>                                                                                  -    17.9x       40us
+mul_mat_vec_f<__hip_bfloat16, float, 1, 256, false, false>                                                         5.6x       39us                   -
+fwht_cuda<64>                                                                                                     30.8x       38us    31.6x       38us
+sgemm_tn<16>                                                                                                                     -     2.9x       34us
+flash_attn_kv_idx_to_sparse_lists                                                                                                -    11.6x       31us
+sgemm_reduce                                                                                                                     -     6.6x       30us
+mul_mat_vec_f<float, float, 5, 1024, false, false>                                                                10.5x       29us                   -
+mul_mat_vec_f<float, float, 1, 1024, false, false>                                                                15.4x       29us     3.2x        6us
+mm_ids_helper<10>                                                                                                                -     4.4x       28us
+mul_mat_q<(ggml_type)8, 16, true, false>                                                                                         -     0.6x       26us
+gated_delta_net_cols_cuda<128, false, true>                                                                                      -     0.9x       26us
+mul_mat_vec_f<float, float, 4, 256, false, false>                                                                  6.2x       23us                   -
+flash_attn_stream_k_fixup_uniform<256, 4, 8>                                                                       3.6x       22us                   -
+concat_cont<unsigned int, 0>                                                                                      15.0x       21us     3.9x        6us
+mul_mat_vec_f<float, float, 3, 1024, false, false>                                                                 9.3x       21us                   -
+sgemm_tn<32>                                                                                                                     -     2.2x       20us
+flash_attn_ext_f16<256, 256, 16, 4, false, false, false>                                                                         -     0.0x       20us
+mul_mat_vec_f<float, float, 2, 1024, false, false>                                                                 8.5x       18us     1.3x        4us
+flash_attn_stream_k_fixup_uniform<256, 8, 8>                                                                       2.8x       17us     0.1x        1us
+mul_mat_q<(ggml_type)23, 16, true, false>                                                                                        -     0.1x       17us
+unary_gated_op_kernel<&(op_softplus(float)), float>                                                               11.5x       15us                   -
+mul_mat_q<(ggml_type)14, 64, false, false>                                                                                       -     0.0x       14us
+__amd_rocclr_copyBufferRectAligned                                                                                               -     5.0x       11us
+Cijk_Alik_Bljk_BSS_BH_Bias_HA_S_SAV_UserArgs_MT16x16x32_MI16x16x1_SN_LDSB0_AFC1_AFEM1_AFEM1_ASEM1_CLR1_CADS0_D                   -     0.6x       10us
+k_bin_bcast<&(op_repeat(float, float)), float, float, float>                                                                     -     5.9x       10us
+mul_mat_f<__hip_bfloat162, 32, 13, 7, false>                                                                                     -     0.1x        8us
+quantize_mmq_q8_1<(mmq_q8_1_ds_layout)0, true>                                                                                   -     2.9x        8us
+rms_norm_f32<1024, false, false>                                                                                                 -     3.9x        8us
+convert_unary_cont_vec4<float, __hip_bfloat16>                                                                                   -     3.6x        8us
+flash_attn_combine_results<256>                                                                                    2.3x        7us     1.0x        4us
+ssm_conv_long_token_f32<true, 128ul, 4ul, 32l>                                                                                   -     0.9x        7us
+scale_f32                                                                                                                        -     4.9x        5us
+k_bin_bcast<&(op_add(float, float)), __half, __half, __half, __half const*>                                                      -     0.4x        5us
+mul_mat_vec_q<(ggml_type)8, 2, false, false, true>                                                                               -     0.6x        5us
+convert_unary_cont_vec4<__hip_bfloat16, float>                                                                                   -     3.0x        5us
+mul_mat_q<(ggml_type)14, 48, false, false>                                                                                       -     0.0x        4us
+mul_mat_vec_f<__hip_bfloat16, float, 5, 256, false, false>                                                         0.4x        4us                   -
+argmax_head_fill                                                                                                   2.5x        3us     2.9x        4us
+flash_attn_stream_k_fixup_general<256, 8, 8>                                                                                     -     0.3x        3us
+mul_mat_q<(ggml_type)14, 16, false, false>                                                                                       -     0.0x        3us
+mul_mat_vec_f<__hip_bfloat16, float, 3, 256, false, false>                                                         0.4x        3us                   -
+mul_mat_vec_f<float, float, 8, 64, false, false>                                                                                 -     0.1x        3us
+mul_mat_vec_q<(ggml_type)14, 2, false, false, false>                                                                             -     0.0x        3us
+mul_mat_vec_f<__hip_bfloat16, float, 2, 256, false, false>                                                         0.4x        3us     0.1x        2us
+fill_kernel<__half>                                                                                                              -     0.4x        2us
+mul_mat_q<(ggml_type)8, 112, false, false>                                                                                       -     0.0x        2us
+reduce_rows_f32<false>                                                                                                           -     1.0x        2us
+unary_op_kernel<&(op_silu(float)), float>                                                                                        -     1.0x        1us
+unary_op_kernel<&(op_sqrt(float)), float>                                                                                        -     1.0x        1us
+op_clamp_kernel<float>                                                                                                           -     1.0x        1us
+unary_op_kernel<&(op_abs(float)), float>                                                                                         -     1.0x        1us
+unary_op_kernel<&(op_sgn(float)), float>                                                                                         -     1.0x        1us
+k_set_rows<float, int, __half>                                                                                                   -     0.4x        1us
+mul_mat_q<(ggml_type)8, 96, false, false>                                                                                        -     0.0x        1us
+flash_attn_stream_k_fixup_general<256, 16, 4>                                                                                    -     0.0x        0us
+mul_mat_vec_q<(ggml_type)8, 8, false, false, false>                                                                              -     0.0x        0us
+fill_kernel<float>                                                                                                               -     0.0x        0us
