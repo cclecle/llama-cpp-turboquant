@@ -1,6 +1,6 @@
 #!/bin/bash
 # h3-statecalls.sh <build> [args, default fn-xl-final.args] [seconds 40] : who reads or writes many tensors at once during the SECOND greedy request of a load (the batched state reads / writes of checkpoints and restores): gdb breakpoints on ggml_backend_tensor_get_n / ggml_backend_tensor_set_n print the tensor count (6th argument, register r9: no debug info needed) and the callers, counted per call chain; the calls of llama_context::state_seq_get_data / state_seq_set_data are counted too (builds without the batched tensor calls). H3_WAIT: seconds from the start of the second request to the attach (default 24, past the prefill). One GPU job at a time; production must already be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 b=$1; a=${2:-fn-xl-final.args}; secs=${3:-40}
 pgrep -a llama-server && { echo "a llama-server is running"; exit 1; }
 out=h3-$b; rm -rf $out; mkdir -p $out

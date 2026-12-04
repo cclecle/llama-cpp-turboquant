@@ -6,7 +6,7 @@
 #   kvl   = -nckvl 8 (K9_KVL)
 # Same text md5 as base = exact; else compare with the same pair on the reference build. Output k9-<build>.log.
 # One GPU job at a time; production must be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 BASES=${K9_BASES:-v31val/v7-Qwen3.8-27B-TurboFable-HQ.args q35-xl-final-nospec.args}
 for f in $BASES; do
   src=$(basename $f .args)
@@ -18,7 +18,7 @@ a[a.index('--ctx-size') + 1] = '65536'
 if '--n-cpu-kv-cells' in a:
     i = a.index('--n-cpu-kv-cells'); del a[i:i + 2]
 if '--slot-save-path' in a:
-    a[a.index('--slot-save-path') + 1] = '/mnt/gguf/r9v/bench/v31val/slots-smoke'
+    a[a.index('--slot-save-path') + 1] = '/mnt/cache/bench/v31val/slots-smoke'
 open(out + '-base.args', 'w').write('\n'.join(a) + '\n')
 open(out + '-kvc.args', 'w').write('\n'.join(a + ['--n-cpu-kv-cells', '49152']) + '\n')
 open(out + '-kvl.args', 'w').write('\n'.join(a + ['-nckvl', os.environ.get('K9_KVL', '8')]) + '\n')

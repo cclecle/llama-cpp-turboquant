@@ -6,10 +6,10 @@ import base64, json, os, signal, subprocess, sys, time, urllib.request
 build, argsf, img = sys.argv[1:4]
 a = [x for x in open(argsf).read().split('\n') if x.strip()]
 if '--slot-save-path' in a:
-    a[a.index('--slot-save-path') + 1] = '/mnt/gguf/r9v/bench/v31val/slots-smoke'
+    a[a.index('--slot-save-path') + 1] = '/mnt/cache/bench/v31val/slots-smoke'
 B = '/opt/llamacpp/llama-cpp-mine-%s/build3/bin' % build
 p = subprocess.Popen([B + '/llama-server'] + a + ['--host', '127.0.0.1', '--port', '8093'],
-                     stdout=open('/mnt/gguf/r9v/bench/v31val/v6-%s.log' % build, 'w'), stderr=subprocess.STDOUT,
+                     stdout=open('/mnt/cache/bench/v31val/v6-%s.log' % build, 'w'), stderr=subprocess.STDOUT,
                      env=dict(os.environ, HIP_VISIBLE_DEVICES='0,1', LD_LIBRARY_PATH=B), start_new_session=True)
 while True:
     try:

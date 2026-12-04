@@ -1,6 +1,6 @@
 #!/bin/bash
 # h1-hoststacks.sh <build> [args, default fn-xl-final.args] [samples 80] : what the server's decode thread does during the SECOND greedy request of a load (32k prompt, 1,024 tokens; the n-gram drafters are primed by the first request, so drafts are long): gdb stack samples of the server, and for the thread inside update_slots the chain of llama/ggml/server frames, counted (the 7 outermost frames below update_slots). H1_WAIT: seconds from the start of the second request to the first sample (default 24, past the prefill). One GPU job at a time; production must already be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 b=$1; a=${2:-fn-xl-final.args}; ns=${3:-80}
 pgrep -a llama-server && { echo "a llama-server is running"; exit 1; }
 out=h1-$b; rm -rf $out; mkdir -p $out

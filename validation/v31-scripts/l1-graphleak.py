@@ -10,7 +10,7 @@
 # One GPU job at a time; production must be stopped. Log: v31val/l1-<tag>-<build>.log, samples in .csv
 import json, os, random, re, signal, subprocess, sys, threading, time, urllib.request
 
-BENCH = '/mnt/gguf/r9v/bench'
+BENCH = '/mnt/cache/bench'
 build, argsf, tag = sys.argv[1:4]
 opt = dict(x.split('=', 1) for x in sys.argv[4:])
 N, PMAX, NTOK = int(opt.get('n', 300)), int(opt.get('pmax', 24000)), int(opt.get('ntok', 200))

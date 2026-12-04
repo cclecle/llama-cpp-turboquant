@@ -1,6 +1,6 @@
 #!/bin/bash
 # h2-hosttiming.sh <tag> <build> [build ...] : LLAMA_HOST_TIMING=1 on the greedy ab.sh run (2 requests per load) of each build, Flash-Next :XL with MTP (H2_ARGS: another args file); the server log of each build is kept as h2-<tag>-<build>.log and its host timing lines are printed. One GPU job at a time; production must already be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 tag=$1; shift
 for b in "$@"; do
   pgrep -a llama-server && { echo "a llama-server is running"; exit 1; }

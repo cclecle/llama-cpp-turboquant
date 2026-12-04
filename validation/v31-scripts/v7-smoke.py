@@ -7,7 +7,7 @@
 # One GPU job at a time; production must be stopped. Server log: v31val/v7-<tag>-<build>.log
 import hashlib, json, os, re, signal, subprocess, sys, threading, time, urllib.request, urllib.error
 
-BENCH = '/mnt/gguf/r9v/bench'
+BENCH = '/mnt/cache/bench'
 build, argsf, tag = sys.argv[1:4]
 rest = sys.argv[4:]
 dev = rest.pop(0) if rest and '=' not in rest[0] else '0,1'

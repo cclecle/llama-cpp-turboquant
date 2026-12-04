@@ -3,10 +3,10 @@
 # router (port 20099, the unit's flags) of <build> on a COPY of /opt/llamacpp-config (v31val/store). Prints the model
 # count of the preset (an unknown key aborts the whole router) and writes v31val/v7-<id with : as ->.args per rung
 # (host / port / alias dropped). The child starts loading: one GPU job at a time; production must be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 b=$1; g=$2; shift 2
 B=/opt/llamacpp/llama-cpp-mine-$b/build3/bin
-W=/mnt/gguf/r9v/bench/v31val
+W=/mnt/cache/bench/v31val
 mkdir -p $W/slots-router; rm -rf $W/store; cp -a /opt/llamacpp-config $W/store; rm -rf $W/store/.git
 pgrep -x llama-server > /dev/null && { echo "a llama-server is running"; exit 1; }
 if [ $g = SINGLEGPU ]; then

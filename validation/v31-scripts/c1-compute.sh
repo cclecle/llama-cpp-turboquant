@@ -3,7 +3,7 @@
 # --parallel value and per environment setting (X=0 for none): KV / RS / compute buffer lines of a -lv 4 load and the
 # loaded VRAM per card. C1_UNIFIED=1: --kv-unified instead of the file's setting. C1_UB=n: ubatch and batch size.
 # One GPU job at a time; production must be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 b=$1; args=$2; nps=$3; shift 3
 B=/opt/llamacpp/llama-cpp-mine-$b/build3/bin
 for np in $nps; do

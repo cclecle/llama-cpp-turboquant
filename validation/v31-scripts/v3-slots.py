@@ -8,10 +8,10 @@
 # Options: unified=1 (--kv-unified on both servers), unifiedb=1 (server B only), nospec=1 (drop the draft model and
 # --spec-* flags), mtponly=1 (--spec-type draft-mtp), ctx=N, img=<file> (R1 carries an image), drop=<flag,flag>,
 # add="<extra args, space separated>", ntok=N (tokens per answer, default 200), pchars=N (prompt chars, default 30000).
-# Slot files go to /mnt/gguf/r9v/bench/v31val/slots-<tag>. One GPU job at a time; production must be stopped.
+# Slot files go to /mnt/cache/bench/v31val/slots-<tag>. One GPU job at a time; production must be stopped.
 import base64, hashlib, json, os, re, shutil, signal, subprocess, sys, time, urllib.request, urllib.error
 
-BENCH = '/mnt/gguf/r9v/bench'
+BENCH = '/mnt/cache/bench'
 build, argsf, tag, npa, npb = sys.argv[1:6]
 opt = dict(x.split('=', 1) for x in sys.argv[6:])
 PORT = 8091

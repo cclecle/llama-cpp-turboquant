@@ -8,7 +8,7 @@
 # DP_TAG: output directory suffix. DP_HIP=1: also trace the host's HIP calls (--hip-runtime-trace, for
 # hostgap_anatomy.py: what the host does while the GPUs idle). DP_EXTRA: more rocprofv3 flags (--memory-copy-trace);
 # DP_ENV: env assignments for the server. DP_CTX: the context (default 65536). DP_ROCPROF: the rocprofv3 of the build's ROCm (default: the one on PATH).
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 b=${1:-v18}
 out=prof-decode-$b${DP_TAG:-}
 rm -rf $out; mkdir -p $out

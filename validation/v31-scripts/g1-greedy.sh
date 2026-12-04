@@ -1,6 +1,6 @@
 #!/bin/bash
 # g1-greedy.sh <tag> <build> [build ...] : the greedy ab.sh run (32k prompt, 1,024 tokens, 2 requests per load) of each build on Flash-Next :XL, first without speculation then with MTP; output in g1-<tag>.log. G1_ARGS: other args files (space separated). One GPU job at a time; production must already be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 tag=$1; shift
 for a in ${G1_ARGS:-fn-xl-final-nospec.args fn-xl-final.args}; do
   for b in "$@"; do

@@ -1,6 +1,6 @@
 #!/bin/bash
 # t1-tests.sh [build, default v31dev] : the full test-backend-ops (first GPU) then test-llama-archs of a build, logs in t1-<build>-backend-ops.log / t1-<build>-archs.log, summary in t1-<build>.out (exit codes, OK / FAIL counts, the failing cases, abort lines: test-llama-archs can exit 0 after an abort). One GPU job at a time; production must already be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 b=${1:-v31dev}
 B=/opt/llamacpp/llama-cpp-mine-$b/build3/bin
 pgrep -a llama-server && { echo "a llama-server is running"; exit 1; }

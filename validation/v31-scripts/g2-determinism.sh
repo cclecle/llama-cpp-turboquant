@@ -1,6 +1,6 @@
 #!/bin/bash
 # g2-determinism.sh <tag> <build> [loads, default 4] : the greedy MTP ab.sh run (2 requests per load) repeated over several loads of one build; the md5 of each request must be the same on every load. G2_ARGS: another args file. G2_STRESS=n: n busy loops on the server's first cores during each load, to move the host timing (a race shows more often). Output in g2-<tag>.log, the distinct (request, md5) pairs at the end. One GPU job at a time; production must already be stopped.
-cd /mnt/gguf/r9v/bench
+cd /mnt/cache/bench
 tag=$1; b=$2; n=${3:-4}
 for i in $(seq 1 $n); do
   pgrep -a llama-server && { echo "a llama-server is running"; exit 1; }

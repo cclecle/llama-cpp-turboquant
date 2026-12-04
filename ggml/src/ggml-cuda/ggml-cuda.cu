@@ -1000,6 +1000,9 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+// a destroyed stream must leave the staged upload bookkeeping
+static void ggml_cuda_staged_upload_forget(cudaStream_t stream);
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
@@ -1010,6 +1013,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
+                ggml_cuda_staged_upload_forget(streams[i][j]);
                 CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
             }
             if (cublas_handles[i][j] != nullptr) {
@@ -1204,6 +1208,14 @@ static void ggml_cuda_staged_upload_fence(int device, cudaStream_t stream, bool 
     }
     if (writes && std::find(u.computed.begin(), u.computed.end(), stream) == u.computed.end()) {
         u.computed.push_back(stream);
+    }
+}
+
+static void ggml_cuda_staged_upload_forget(cudaStream_t stream) {
+    for (ggml_cuda_staged_uploads & u : g_staged_uploads) {
+        std::lock_guard<std::mutex> lock(u.mutex);
+        u.computed.erase(std::remove(u.computed.begin(), u.computed.end(), stream), u.computed.end());
+        u.seen.erase(stream);
     }
 }
 

@@ -151,3 +151,74 @@ Trace after row 4 (`bash k1-builds.sh fn-xl-final.args mtpc v31dev`, against the
 - Texts: v7-smoke TurboFable :HQ md5 8bc5f2a5 / 401d6364 / 05b8ef3f and 122B b0179ef2 / 407bcddb / 841d3c26, the same as before the change; TurboFable :XL single GPU 6d614f59 / 356c78a1 / ed883998, unchanged. Slot files (v3-slots.py, Flash-Next :XL s1 no-spec and s2 MTP) bit-identical to the files of the build without the change (md5 c7030cca, c8c20982); restored texts as before (s1 847c4ac8 all SAME; s2 / s4 711ff6e2 new server SAME, same server DIFFERENT as before: the drafters are primed). TurboFable :HQ s2: new server SAME, same server DIFFERENT (same pattern).
 - Flash-Next gate (`g1-greedy.sh ckpt v31dev`): no-spec md5 23406b06, 23.52 / 23.32 ms/step; MTP md5 14697af4 / 087ec544, request 1 33.63 ms/step (97.8 t/s), request 2 41.52 ms/step (122.0 t/s, was 45.13 / 112.2); VRAM 31,169 MiB per card.
 - Cost: 16 MiB pinned host memory per meta buffer that does state IO, allocated on first use. Left: the restore of the no-spec Flash-Next state (113 MiB, large pieces) is 2.3 ms slower (extra host memcpy); the host memcpy is now the floor (about 185 MiB per TurboFable checkpoint); single `get_tensor` / `set_tensor` (llama_state_seq_save_file, scheduler inputs) unchanged.
+
+## 8. Second pass: the verify-pass leftovers, TurboFable :HQ, prefill (2026-12-04, evening)
+
+Start of this pass (build of section 7, `g1-r8base.log`): Flash-Next :XL MTP request 1 33.52 ms/step, request 2 41.44, no-spec 23.2, VRAM 30,696 MiB; Flash-Next :M 8k request 32.4 ms/step (v30 30.4); TurboFable :HQ greedy 67.1 ms/step (v30 63.1).
+
+New tools (`validation/v31-scripts`, copied to the bench dir): `k10_layer.py <prof dir> <anchor kernel> [occurrence] [count]` (the dispatch sequence of one layer), `k11_longfa.py` (attention cost of the verify passes of more than 8 tokens against the short ones), `k12_prefill.py` (kernel table of the prefill window of a trace), `r8-final.sh` (the closing runs of this section).
+
+Re-trace first (`bash k1-builds.sh fn-xl-final.args r8a v30 v31dev`, v30 again warm as `r8b`). Two things the trace of section 3 had hidden: v30's 4-warp q8_0 mat-vec for verify batches (`mul_mat_vec_q<q8_0, 4, false, false, true>`, 98 calls per step at 8.4 us against 13.8 us for the one-warp kernel) was not in the port, and the fork's `top_k_row` kernel was in the tree but only the argmax head called it.
+
+| # | item | before | after | kept | text md5 |
+|---|---|---|---|---|---|
+| 1 | Mask compaction for the sparse lists (`flash_attn_mask_to_sparse_indices`, `fattn.cu`): 1,024 threads, each warp owns a contiguous range of columns, counts it, then writes behind the warps before it; no barrier per chunk | 23 us per call, MTP request 1 33.52 ms/step | 10 us per call, 32.93 ms/step | kept | same (same lists) |
+| 2 | Tall-K q8_0 mat-vec at 2-8 columns on RDNA4 (v30 d5e2f18c5): 4 warps split the K loop below 2,048 rows and from 128 K blocks (`mmvq.cu`, `GGML_CUDA_MMVQ_TALL_K=0` = one warp) | 13.8 us per call (98 per step), 32.93 ms/step | 8.0 us per call, 31.95 ms/step (3.22 tok/step, another text) | kept | changes: the 4 warps sum the K loop in another order. MTP 14697af4 / 087ec544 -> 9594e813 / ce9152d4; no-spec 23406b06 -> 029b27d6 (the prompt tail is a batch of 2-8 tokens). With `GGML_CUDA_MMVQ_TALL_K=0` the old texts come back |
+| 3 | Indexer top-k on HIP through `top_k_row` (one dispatch) in place of the radix select (init + 4 histogram + 4 select + gather), `top-k.cu`, `GGML_CUDA_TOP_K_ROW=0` = radix. Same set, ties take the lowest columns in both | 10 dispatches, about 33 us per QSA layer; 31.95 ms/step | 1 dispatch, 9 us; 31.35 ms/step | kept | same |
+| 4 | Staged uploads (v30 695845f26, `ggml-cuda.cu`): writes of up to 4 MB into compute buffers go through a 64 MB pinned ring on one upload stream per device, ordered on the GPU with the graphs by events; every other copy path of the buffer and backend interfaces waits for the uploads (`GGML_CUDA_STAGED_UPLOAD=0` = blocking copies). Not the taken-out async patch of section 4: the source is copied into pinned memory before the call returns | MTP 31.81 / 40.23 ms/step (same build, env off) | 29.93 / 38.51 ms/step; no-spec 23.2 -> 22.3 ms/step with items 1 and 3 | kept | same |
+| 5 | Sparse tile kernel for verify batches of more than 8 queries (rule on gathered rows against cache rows) | long passes (6 of 76 in request 2): attention 11.97 ms per pass | 11.15 ms per pass at the widest rule, no change at the rule that never reads more rows than the dense kernel | reverted | - |
+| 6 | RDNA4 WMMA verify band (v30 b3797e4c2, selection only): head 256, 5-8 Q heads per K/V head, 2-8 queries run `flash_attn_ext_f16<256, 256, 2, 8>` in place of `flash_attn_tile<256, 256, 8, 2>`, with a fixed number of blocks per output tile (one per CU; `GGML_HIP_FA_BAND_WMMA=0`, `GGML_HIP_FA_BAND_WMMA_SPLIT`). TurboFable 27B :HQ (12 Q heads / 2 K/V heads per card, f16 cache) | tile 408 us per call, 6.8 ms per step; greedy 67.09 ms/step, 50.3 t/s (v30 63.12, 54.6) | 186 us per call (323 us before the fixed block count); greedy 62.31 ms/step, 56.4 t/s; request 2 91.1 t/s (v30 64.7) | kept | TurboFable changes (2456af36 -> 07c66918 / 5acbd94c); Flash-Next and 122B unchanged |
+| 7 | `mm_ids_helper` over 8 warps per expert from 512 tokens (v30 60033c411, on upstream's tile_spec output, `mmid.cu`, `GGML_CUDA_MMID_WAVES=0` = one warp) | 414 us per call, 0.97 s per 32k prefill; no-spec prefill 1,921 t/s, MTP 1,527 / 1,703 | (v30: 67 us per call) no-spec 2,016 t/s, MTP 1,592 / 1,786 (v30 1,607 / 1,781) | kept | same |
+
+Notes per item:
+
+- Item 5: at 33k cells a query gathers 4,099 rows, so the per-query gathers beat the dense WMMA kernel only up to about 13 queries, and most long passes of the test carry far more tokens (n-gram drafts). Each long pass costs about 108 ms of wall for 12 ms of attention: the rest is the graph re-capture of section 2b, which is not touched.
+- Item 6 is the selection part of the v30 band. Not ported: the native q8_0 K/V read inside the WMMA kernel (a q8_0 cache is still converted to f16 for the batch, as for the tile kernel before) and the round-robin K/V split that gave every width the same summation order. `n_q = 1` keeps the vector kernel.
+- v30 measured right after a v31dev load is slow for two to three loads (prefill 706-1,105 t/s, 35.7-42.1 ms/step against 1,607 and 32.65 when it runs alone): `g1-r8v30*.log`. The v30 figures used here are the ones of section 2 and the warm trace `r8b`.
+- A CPU job on the rig during a measurement halves the prefill of that run (the first v30 run of this pass). The trace tools were only run between measurements after that.
+
+Trace after items 1-4 (`r8c` against v30 `r8b`, per step, traced): wall 37.55 against 38.83 ms, GPU busy 23.65 against 24.87, verify pass 29.71 ms / 2,833 dispatches against 30.39 / 2,603, draft passes 1.17 against 1.13 ms. A QSA layer's attention block (indexer, top-k, mask, lists, conversion, attention, combine): 89 us in 8 dispatches against 105 us in 7 on v30. A recurrent layer: 54 dispatches, 532 us against 51 and 560.
+
+Prefill trace of the same runs (`k12_prefill.py`, first request): v30 20.4 s, v31dev 22.0 s. Two gaps: `mm_ids_helper<10>` 973 ms against v30's `mm_ids_helper_waves<10, 8>` 155 ms (item 7), and the QSA attention, dense `flash_attn_ext_f16<256, 256, 16, 4>` 1,805 ms against v30's sparse `(8, 8)` lists 691 + 165 ms (left, see below).
+
+Left, with the reason:
+
+- Sparse masked QSA attention at prefill: +0.95 s per 32k prompt against v30 (about 4.5% of the prefill). Needs upstream's wide sparse variant of the mma kernel compiled and validated for WMMA, or the fork's (8, 8) list kernel ported. With item 7 the greedy prefill is at v30's level anyway.
+- `k_get_rows_float` (+100 dispatches per step) and the indexer key store of a QSA layer (about 17 small dispatches): upstream's replay layout of the recurrent state and its persistent pooled keys. Layer for layer the cost is at or below v30's, see the trace above.
+- `h_nextn_dev_alloc: the device has no events`: upstream's on-device handoff of the hidden rows to the MTP context needs backend events that the meta backend does not have. v30 also went through host memory, so nothing was lost; the draft passes cost the same as on v30.
+- `Flash Attention over K/V rows not supported`: the kv_rows attention is NVIDIA only in upstream (`fattn.cu`), on one HIP device as well as on Meta. Not a v30 feature.
+- Native q8_0 K/V in the WMMA kernel and the fixed-order K/V split of the band (item 6), the fork's sparse (1, 16) kernel for long verify batches (item 5).
+- An unknown file appeared in the worktree during this pass (`validation/v31-scripts/l1-graphleak.py`, also in the bench dir, 19:30 rig time); `sync.sh` committed it with a wip commit. It was not run and not edited here.
+
+State at the end of this pass (the bench dir `/mnt/gguf/r9v` was deleted on the rig while the closing runs were in flight, so the list below separates what was measured from what was not):
+
+| | v30 | start of this pass | end (build with items 1-4, 6, 7) |
+|---|---|---|---|
+| Flash-Next :XL no-spec (request 2) | 1,916 pp / 23.22 ms/step | 1,928 / 23.2, md5 23406b06 | 2,016 pp / 22.02 ms/step, md5 029b27d6 (`ab-r8-4.log`) |
+| Flash-Next :XL MTP request 1 / 2 | 32.65 / 34.65 ms/step (3.17 / 3.75 tok/step) | 33.52 / 41.44 (3.29 / 5.07), md5 14697af4 / 087ec544 | 30.08 / 38.56 (3.22 / 4.81), 106.95 / 124.56 t/s, md5 9594e813 / ce9152d4, prefill 1,592 / 1,786 (`ab-r8-5.log`) |
+| Flash-Next VRAM per card (MTP greedy) | 31,430 MiB | 30,696 | 30,646-30,651 |
+| Flash-Next :M 8k request (v7-smoke) | 30.5 ms/step, 105.8 t/s | 32.5, 96.2 t/s | 30.1 ms/step, 99.6 t/s, peak 30,692 MiB (build with items 1-4 only) |
+| TurboFable 27B :HQ greedy, request 1 / 2 | 63.12 / 63.47 ms/step, 54.6 / 64.7 t/s | 67.09 / 66.96, 50.3 / 59.4 t/s | 62.31 / 65.29 ms/step (3.52 / 5.95 tok/step), 56.4 / 91.1 t/s, VRAM 21,271-21,305 (v30 21,763) |
+| Qwen3.5-122B :XL no-spec / MTP | - | 2,132 pp / 43.96 t/s; 62.17 / 62.54 t/s | 2,114 / 43.86, md5 e19fd889; 63.87 / 64.30 t/s, md5 d09e5b25, VRAM 30,153 (build with items 1-4, 6) |
+
+Measured and done:
+
+- Determinism: Flash-Next MTP 4 loads, one text per request (9594e813 / ce9152d4), TurboFable :HQ 4 loads (07c66918 / 5acbd94c), both on the build with items 1-4 and 6. Item 7 kept the Flash-Next texts on one no-spec and one MTP load.
+- `test-backend-ops -o MUL_MAT_ID` on both GPUs after item 7: 1,153 OK, 0 FAIL each.
+
+NOT done (the closing chain `r8-final.sh` was cut by the deletion; its logs are gone):
+
+- The full `test-backend-ops` and `test-llama-archs` on the final build, and `-o MUL_MAT`, `TOP_K`, `FLASH_ATTN_EXT`, `TOP_K_MASK` on either GPU after items 1-4 and 6. Items 2, 3, 6 and the staged uploads are covered by the greedy runs only.
+- The pooled client-like A/B against v30 (target: pooled prefill not below v30). Only the greedy prefill is known.
+- The :M smoke, the 122B check and the determinism soak on the last build (item 7 came after them); 122B prefill with item 7 is not measured.
+- Staged uploads on single-GPU rungs and on models other than Flash-Next, TurboFable :HQ and 122B; the band on q8_0 caches and on single-GPU qwen35 rungs (same rule applies there, not measured). TurboFable VRAM rose 34 MiB between request 1 and 2 with the band (21,271 -> 21,305): not followed over more requests.
+
+Re-run after the bench dir was restored at `/mnt/cache/bench` (final build, args rebuilt with `v7-args.sh` and `r8-args.py`, chain `r8-final.sh`):
+
+| run | result |
+|---|---|
+| Flash-Next :XL no-spec | md5 029b27d6, 22.79 / 22.25 ms/step, prefill 1,718 / 2,015 t/s, VRAM 27,971 MiB |
+| Flash-Next :XL MTP | md5 9594e813 / ce9152d4, 30.28 / 38.91 ms/step, 106.26 / 123.44 t/s, prefill 1,591 / 1,785, VRAM 30,646-30,651 |
+| Flash-Next :M smoke, 8k request | 99.91 t/s, 200 of 300 tokens from drafts: 30.0 ms/step (v30 30.5), prefill 1,865 t/s (v30 1,722), peak 30,692 MiB, no suspicious log line |
+| TurboFable :HQ greedy | md5 07c66918 / 5acbd94c (6th load with these texts), 62.72 / 65.55 ms/step, 56.05 / 90.73 t/s, VRAM 21,270-21,304 |
+| Qwen3.5-122B :XL | no-spec md5 e19fd889, 2,172 pp / 44.01 t/s; MTP md5 d09e5b25, 63.60 / 64.25 t/s, 47.03 / 46.56 ms/step, prefill 1,868 / 1,997, VRAM 30,151 |

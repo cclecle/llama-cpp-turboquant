@@ -3,7 +3,7 @@
 # /completion of 128 tokens (the count-to-40 prompt, or Q1_PROMPT), then the text head, its md5, the timings and the
 # abort / assert lines of the log (v31val/q1-<tag>-<build>.log). Q1_ENV="K=V ...": extra environment.
 # One GPU job at a time; production must be stopped.
-cd /mnt/gguf/r9v/bench/v31val
+cd /mnt/cache/bench/v31val
 b=$1; tag=$2; M=$3; shift 3
 pgrep -x llama-server > /dev/null && { echo "a llama-server is running"; exit 1; }
 L=q1-$tag-$b.log
