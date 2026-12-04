@@ -48,5 +48,14 @@ Ranked gaps (us per step per GPU, MTP trace; no-spec in brackets):
 
 The verify pass holds +6.5 ms of the +8.9 ms traced (busy +3.6, idle +2.9 for +950 dispatches); the draft side about +2.2 ms.
 
+Greedy baselines (`bash g1-greedy.sh <tag> <build>`: ab.sh, 2 requests per load; the second MTP request runs with the n-gram drafters primed by the first, so its verify batches are longer and its text differs from the first: compare request 1 with request 1 and request 2 with request 2):
+
+| build | no-spec ms/step (req 1 / 2) | prefill (req 2) | MTP req 1 | MTP req 2 | VRAM MTP |
+|---|---|---|---|---|---|
+| v30 | 23.45 / 23.22 | 1,916 | 32.65 ms/step, 3.17 tok/step | 34.65, 3.75 | 31,430 |
+| v31dev at the start | 25.78 / 25.61 | 1,893 | 37.66, 3.18 | **57.63, 4.11** | 31,123 |
+
+The second request is where most of the pooled gap sits: +23 ms per step against +5 for the first. The single-request traces above do not show it (few n-gram drafts), see 2b.
+
 ## 3. Ports, one at a time
 

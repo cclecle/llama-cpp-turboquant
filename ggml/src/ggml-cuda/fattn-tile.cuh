@@ -780,12 +780,17 @@ static __global__ void flash_attn_tile(
 
     // Skip unused kernel variants for faster compilation:
 
-#ifndef GCN
+#if defined(RDNA4)
+    if constexpr (use_sparse && DKQ != 256) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#elif !defined(GCN)
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
         return;
     }
-#endif // GCN
+#endif // defined(RDNA4)
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
