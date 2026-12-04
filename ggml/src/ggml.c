@@ -1120,7 +1120,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1237,7 +1237,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5612,6 +5612,16 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
     return (enum ggml_prec) prec_i32;
 }
 
+static bool g_fa_tensor_parallel = false;
+
+void ggml_set_fa_tensor_parallel(bool enable) {
+    g_fa_tensor_parallel = enable;
+}
+
+bool ggml_get_fa_tensor_parallel(void) {
+    return g_fa_tensor_parallel;
+}
+
 void ggml_flash_attn_ext_set_n_kv_max(
         struct ggml_tensor * a,
         int32_t              n_kv_max) {
@@ -5724,6 +5734,52 @@ void ggml_flash_attn_ext_add_indexed_bias(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT((bias == NULL) == (bias_idxs == NULL));
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
+}
+
+void ggml_flash_attn_ext_add_lse(
+        struct ggml_tensor * a,
+        struct ggml_tensor * lse) {
+    if (!lse) {
+        a->src[8] = NULL;
+        return;
+    }
+
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[8] == NULL);
+    GGML_ASSERT(lse->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(lse));
+    GGML_ASSERT(lse->ne[0] == 1);
+    GGML_ASSERT(lse->ne[1] == a->ne[1]);
+    GGML_ASSERT(lse->ne[2] == a->ne[2]);
+    GGML_ASSERT(lse->ne[3] == a->ne[3]);
+
+    // the op writes into it, so ggml-alloc must not hand the memory to anything else
+    ggml_set_output(lse);
+
+    a->src[8] = lse;
+}
+
+void ggml_flash_attn_ext_add_kq_derived(
+        struct ggml_tensor * a,
+        struct ggml_tensor * cell,
+        struct ggml_tensor * tok) {
+    if (!cell) {
+        a->src[9] = NULL;
+        a->src[10] = NULL;
+        return;
+    }
+
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[3] == NULL); // the derived form replaces the mask
+    GGML_ASSERT(tok != NULL);
+    GGML_ASSERT(cell->type == GGML_TYPE_I32 && tok->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(cell) && ggml_is_contiguous(tok));
+    GGML_ASSERT(cell->ne[0] == 2 && cell->ne[1] == a->src[1]->ne[1]); // one {pos, yx} per K row
+    GGML_ASSERT(tok->ne[0] == a->src[0]->ne[1] && tok->ne[1] == 3);   // {lo, hi, yx} per Q row
+    GGML_ASSERT(a->src[0]->ne[3] == 1); // a single sequence
+
+    a->src[9] = cell;
+    a->src[10] = tok;
 }
 
 // ggml_flash_attn_back

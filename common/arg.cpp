@@ -236,6 +236,15 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         if (buft) {
             buft_list[ggml_backend_buft_name(buft)] = buft;
         }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (reg) {
+            auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
+            if (get_extra_bufts) {
+                for (ggml_backend_buffer_type_t * p = get_extra_bufts(dev); p && *p; ++p) {
+                    buft_list[ggml_backend_buft_name(*p)] = *p;
+                }
+            }
+        }
     }
 
     for (const auto & override : string_split<std::string>(value, ',')) {
@@ -349,9 +358,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
     common_download_hf_plan plan_spec;
     common_download_opts opts;
 
-    const bool spec_type_draft_mtp = std::find(params.speculative.types.begin(),
-                                        params.speculative.types.end(),
-                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_type_draft_mtp = params.speculative.has_mtp();
 
     const bool spec_type_draft_dflash = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
@@ -1704,6 +1711,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--mtmd-checkpoints"},
+        {"--no-mtmd-checkpoints"},
+        "allow context checkpoints on batches that processed image/audio chunks (default: disabled)\n"
+        "without them, a restored multimodal prompt on an SWA or hybrid model finds no checkpoint to\n"
+        "roll back to and falls back to re-processing the whole prompt. off by default because the\n"
+        "checkpoint selection compares positions against token counts, which differ for M-RoPE models",
+        [](common_params & params, bool value) {
+            params.mtmd_checkpoints = value;
+        }
+    ).set_env("LLAMA_ARG_MTMD_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -2414,6 +2432,210 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.no_kv_offload = !value;
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD"));
+    add_opt(common_arg(
+        {"--op-offload-min-batch"}, "N",
+        "minimum batch size for an op with host RAM weights to be offloaded to the GPU (default: 32)\n"
+        "only applies to weights kept on the CPU by -ot or a partial -ngl; below it the op runs on the CPU\n"
+        "measured on gfx1201 with MoE experts on the CPU, the CPU stays faster up to ~400 tokens\n"
+        "keep this at or below --ubatch-size, else all prompt processing for those weights runs on the CPU",
+        [](common_params & params, int value) {
+            // consumed by ggml_backend_*_device_offload_op in the GPU backends
+            common_set_env("GGML_OP_OFFLOAD_MIN_BATCH", std::to_string(value));
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_OP_OFFLOAD_MIN_BATCH"));
+    add_opt(common_arg(
+        {"--moe-hybrid"}, "on|off",
+        "keep the hottest MoE experts in VRAM and compute them on the GPU while the CPU computes the\n"
+        "rest of the same op (default: off). only affects experts kept in host RAM by -ot, -cmoe or\n"
+        "-ncmoe. the split is per expert and per output row, so both sides write disjoint rows",
+        [](common_params & params, const std::string & value) {
+            // consumed by the hybrid MUL_MAT_ID kernel in the CPU backend and by the GPU pool
+            common_set_env("GGML_MOE_HYBRID", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID"));
+    add_opt(common_arg(
+        {"--moe-hot-experts"}, "FILE",
+        "hot MoE experts per layer for the <device>_TIERED buffer type (select it with -ot, e.g.\n"
+        "-ot ffn_(gate|up|down)_exps=ROCm0_TIERED): lines \"blk.<layer> <id> <id> ...\" (scripts/fleet/moe_hotset.py).\n"
+        "the listed experts are stored in VRAM, all others in pinned host memory read in place over the bus;\n"
+        "each expert lives in one place only. GGML_CUDA_MOE_TIERED=0 makes every expert cold",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_CUDA_MOE_HOT_FILE", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HOT_EXPERTS"));
+    add_opt(common_arg(
+        {"--moe-cache-slots"}, "N",
+        "expert cache for the <device>_TIERED buffer type: N VRAM slots per layer and device that hold copies of\n"
+        "cold experts, refilled least recently used first from the routes of decode and verify batches, on the GPU\n"
+        "(default: 0 = off). the slots come out of the VRAM the hot experts could use",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_CUDA_MOE_CACHE_SLOTS", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_SLOTS"));
+    add_opt(common_arg(
+        {"--moe-cache-admit"}, "W",
+        "expert cache admission: fill a cold expert only if it also missed within the last W steps of its layer\n"
+        "(second touch; default: 0 = fill the most routed miss of every step)",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_CUDA_MOE_CACHE_ADMIT", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_ADMIT"));
+    add_opt(common_arg(
+        {"--moe-census"}, "FILE",
+        "route census for the <device>_TIERED expert cache (needs --moe-cache-slots >= 1): count the routes of every\n"
+        "expert in decode and verify steps and append them to FILE when the model is freed, one line\n"
+        "\"blk.<layer> <count per expert>\" per layer and device (scripts/fleet/moe_hotset.py --counts FILE)",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_CUDA_MOE_CENSUS", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_CENSUS"));
+    add_opt(common_arg(
+        {"--moe-hybrid-vram"}, "auto|MiB",
+        "VRAM the class-1 experts may use, in total across devices (default: auto = every free byte\n"
+        "beyond --moe-hybrid-reserve). prefer --moe-hybrid-experts, which says the same thing in the\n"
+        "units the placement actually works in. only used with --moe-hybrid",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_MOE_HYBRID_VRAM", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_VRAM"));
+    add_opt(common_arg(
+        {"--moe-hybrid-experts"}, "N|auto",
+        "how many experts PER TENSOR are held in VRAM and computed on the GPU (class 1). the rest\n"
+        "stay in host RAM and are computed by the CPU (class 3), except the share handed to the GPU\n"
+        "by --moe-hybrid-stream (class 2). auto (default) fills the VRAM left by --moe-hybrid-reserve.\n"
+        "which experts are resident is decided by measured demand and revisited every\n"
+        "--moe-hybrid-migrate tokens, so N is the size of the resident set, not a fixed list",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_MOE_HYBRID_EXPERTS", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_EXPERTS"));
+    add_opt(common_arg(
+        {"--moe-hybrid-reserve"}, "MiB",
+        "VRAM per device left free for the KV cache and compute buffers when sizing the expert set\n"
+        "automatically (default: 512). everything above this is used for experts, so raise it if the\n"
+        "context is long enough that the KV cache needs the room",
+        [](common_params & params, int value) {
+            common_set_env("GGML_MOE_HYBRID_RESERVE_MB", std::to_string(value));
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_RESERVE"));
+    add_opt(common_arg(
+        {"--moe-hybrid-stream"}, "FRAC",
+        "AT DECODE, the share of a non-resident expert's output rows the GPU takes, reading those\n"
+        "weights from host RAM over PCIe while the CPU computes the rest of the same expert\n"
+        "(default: 0, off). both readers share one memory controller, so this buys less than its\n"
+        "face value. requires --moe-hybrid-dma on",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_MOE_HYBRID_STREAM", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_STREAM"));
+    add_opt(common_arg(
+        {"--moe-hybrid-stream-prefill"}, "FRAC",
+        "the same share AT PREFILL (default: 0). prefill and decode want different answers: at decode\n"
+        "the GPU has capacity to spare and reading host weights adds bandwidth, while at prefill it is\n"
+        "already busy with attention and the dense layers and the same work displaces the critical\n"
+        "path. measured on Mistral-119B, 0.30 moved decode 16.5 -> 21.9 and prefill 373 -> 300",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_MOE_HYBRID_STREAM_PREFILL", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_STREAM_PREFILL"));
+    add_opt(common_arg(
+        {"--moe-hybrid-stream-batch"}, "N",
+        "tokens in a node at or below which it counts as decode for the two shares above\n"
+        "(default: 32). a speculative verify batch is a dozen or so tokens and is still bandwidth\n"
+        "bound, so it belongs on the decode side of this line",
+        [](common_params & params, int value) {
+            common_set_env("GGML_MOE_HYBRID_STREAM_BATCH", std::to_string(value));
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_STREAM_BATCH"));
+    add_opt(common_arg(
+        {"--moe-hybrid-dma"}, "on|off",
+        "register the host expert weights so the GPU can read them directly (default: off)\n"
+        "needed by --moe-hybrid-stream. pinning the pages was measured to cost ~11% of CPU-side\n"
+        "decode on gfx1201, so check the census before leaving it on",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_MOE_HYBRID_DMA", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_DMA"));
+    add_opt(common_arg(
+        {"--moe-hybrid-migrate"}, "N",
+        "tokens between expert re-placement passes (default: 512). demand is scored every token but\n"
+        "the resident set is only rewritten every N, so admission never churns inside a step",
+        [](common_params & params, int value) {
+            common_set_env("GGML_MOE_HYBRID_MIGRATE", std::to_string(value));
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_MIGRATE"));
+    add_opt(common_arg(
+        {"--moe-hybrid-decode"}, "on|off",
+        "whether the per-expert slots serve decode-sized nodes (default: on). with block promotion\n"
+        "carrying decode, 'off' leaves non-promoted blocks purely on the CPU at decode - the\n"
+        "~0.3 ms/node dispatch overhead exceeds what the slots save at batch 1 - while the slots\n"
+        "still serve prefill, where batched MMQ amortizes everything",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_MOE_HYBRID_DECODE", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_DECODE"));
+    add_opt(common_arg(
+        {"--moe-hybrid-hysteresis"}, "F",
+        "score multiplier a resident expert defends its slot with (default: 1.5). a challenger must\n"
+        "beat the incumbent by this factor before the swap is paid for; measured on Mistral-119B,\n"
+        "2.5 halved evictions and refill traffic at equal throughput against 1.5",
+        [](common_params & params, const std::string & value) {
+            common_set_env("GGML_MOE_HYBRID_HYSTERESIS", value);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_MOE_HYBRID_HYSTERESIS"));
+    add_opt(common_arg(
+        {"-nckvl", "--n-cpu-kv-layers"}, "N",
+        string_format(
+            "keep the KV cache of the first N layers in host RAM instead of VRAM (default: %d)\n"
+            "every layer's KV is read once per token, so a layer in RAM costs bus bandwidth every token\n"
+            "while a layer on the device costs none. use this to fill whatever VRAM is left with KV and\n"
+            "spill only the remainder, instead of the all-or-nothing --no-kv-offload",
+            params.n_cpu_kv_layers),
+        [](common_params & params, int value) {
+            params.n_cpu_kv_layers = value;
+        }
+    ).set_env("LLAMA_ARG_N_CPU_KV_LAYERS"));
+    add_opt(common_arg(
+        {"-nckvc", "--n-cpu-kv-cells"}, "N",
+        string_format(
+            "keep the last N cells of every slot's KV cache in host RAM instead of VRAM (default: %d)\n"
+            "unlike -nckvl this splits by position, not by layer: a conversation that stays below\n"
+            "(ctx-size/parallel - N) tokens never touches host RAM and runs at full VRAM speed,\n"
+            "and only the part beyond it costs bus bandwidth. rounded up to a multiple of 256.\n"
+            "requires flash attention",
+            params.n_cpu_kv_cells),
+        [](common_params & params, int value) {
+            params.n_cpu_kv_cells = value;
+        }
+    ).set_env("LLAMA_ARG_N_CPU_KV_CELLS"));
+    add_opt(common_arg(
+        {"--spec-draft-cpu-kv-cells"}, "on|off",
+        string_format(
+            "also apply --n-cpu-kv-cells to the draft KV cache of every speculative type\n"
+            "(draft-mtp, eagle, dflash, draft models, ...) (default: %s)\n"
+            "the draft KV is read on every drafted token, so this costs draft speed. use it when\n"
+            "the offload is a fallback to fit the context at all and VRAM matters more",
+            params.speculative.draft.cpu_kv_cells ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.cpu_kv_cells = is_truthy(value);
+        }
+    ).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_KV_CELLS"));
     add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
@@ -4170,6 +4392,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--spec-draft-kv-offload", "-kvod", "--kv-offload-draft"}, "<0|1>",
+        string_format(
+            "keep the draft model's KV cache in VRAM, independently of --no-kv-offload/-nckvl\n"
+            "a draft head is tiny but runs several sequential decodes per target step, so moving its\n"
+            "KV to host RAM costs far more latency than the VRAM it saves (default: %d)",
+            params.speculative.draft.kv_offload
+        ),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.kv_offload = std::stoi(value) != 0;
+        }
+    ).set_env("LLAMA_ARG_SPEC_DRAFT_KV_OFFLOAD"));
+    add_opt(common_arg(
         {"--spec-draft-type-k", "-ctkd", "--cache-type-k-draft"}, "TYPE",
         string_format(
             "KV cache data type for K for the draft model\n"
@@ -4221,11 +4455,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
-        string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
+        string_format("number of tokens to draft for speculative decoding (default: %d, max: 15)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
+            // Values above 15 are clamped, and values above 7 get a purity notice, in
+            // common_init_from_params - not here: argument-parser callbacks cannot know the final
+            // verbosity, and the notice belongs with the other range validation.  The 15 cap is the
+            // recurrent rollback snapshot bound (a verify batch decodes n_max + 1 rows and is a
+            // K <= 16 batch); above 7 the flash-attention chooser switches kernel family above 8
+            // rows, which can change greedy output between --spec-type none and draft-mtp.  Both
+            // notices are W level: llama-server's default INFO threshold shows them, while
+            // llama-cli's default ERROR threshold hides them (-lv 2 to see them).
             params.speculative.draft.n_max = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
@@ -4237,7 +4479,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN"));
     add_opt(common_arg(
-        {"--spec-draft-n-ubatch"}, "N",
+        {"--spec-draft-n-ubatch", "--spec-draft-ubatch-size"}, "N",
         string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: %d - same as --n-ubatch)", params.speculative.draft.n_ubatch),
         [](common_params & params, int value) {
             if (value < 0) {
@@ -4246,6 +4488,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_ubatch = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
+    add_opt(common_arg(
+        {"--spec-draft-n-min-adaptive"}, "N",
+        string_format("minimum adaptive MTP draft depth; the depth never drops below it (the default cold start is three steps below --spec-draft-n-max, bounded by this floor) (default: %d)", params.speculative.draft.n_min_adaptive),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.n_min_adaptive = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE"));
+    add_opt(common_arg(
+        {"--spec-draft-n-start"}, "N",
+        "initial adaptive MTP draft depth: the first verify round of each generation starts here "
+        "instead of the default cold start.  Clamped to [--spec-draft-n-min-adaptive, "
+        "--spec-draft-n-max].  Use it to start deeper when the workload settles high (e.g. "
+        "verbatim recall) or shallower for a short generation at a deep context, where a wide "
+        "verify batch costs more.  Unset: three steps below the ceiling, bounded by the floor.",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.n_start = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_START"));
     add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",

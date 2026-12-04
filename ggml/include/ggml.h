@@ -48,7 +48,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+#define GGML_MAX_SRC            12
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -283,6 +283,9 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        // only the largest value of each dst column is used (a greedy draft head): a backend may compute the others
+        // approximately or return -INFINITY for them; the exact path is always correct
+        GGML_HINT_ARGMAX_ONLY      = 2,
     };
 
     // model file types
@@ -2337,6 +2340,34 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs),
             "use ggml_flash_attn_ext_set_bias instead");
+
+    // attach a destination tensor for the log-sum-exp of the softmax denominator
+    //   lse: [1, n_head, n_batch, ne3] F32
+    // the op writes lse in addition to the normalized result. this lets two attention
+    // calls over disjoint KV ranges be merged exactly:
+    //   w_a = sigmoid(lse_a - lse_b), w_b = sigmoid(lse_b - lse_a), out = w_a*out_a + w_b*out_b
+    // a fully masked row gives out = 0 and lse = -INFINITY
+    // note: consumers of lse must also depend on the result of `a`, so that they are
+    //       ordered after the op that writes it
+    GGML_API void ggml_flash_attn_ext_add_lse(
+            struct ggml_tensor * a,
+            struct ggml_tensor * lse);
+
+    // derived kq mask: the op is built with mask == NULL and derives each mask value from
+    // compact per-cell and per-token state instead (from rdna-boosts block 15, extended to M-RoPE):
+    //   cell: [2, n_kv] I32, per KV cell {pos, yx}; pos == INT32_MIN marks a cell never visible
+    //   tok:  [n_batch, 3] I32, rows {lo, hi, yx} per query token
+    // cell c is visible to token t (value 0, else -INFINITY) when
+    //   pos_c >= lo_t && (pos_c < hi_t || (pos_c == hi_t && (uint32) yx_c <= (uint32) yx_t))
+    // yx orders the cells that share a position (the M-RoPE causal clause); use 0 when unused
+    GGML_API void ggml_flash_attn_ext_add_kq_derived(
+            struct ggml_tensor * a,
+            struct ggml_tensor * cell,
+            struct ggml_tensor * tok);
+
+    // hint: attention runs split across devices (tensor split); process-wide, default false
+    GGML_API void ggml_set_fa_tensor_parallel(bool enable);
+    GGML_API bool ggml_get_fa_tensor_parallel(void);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(

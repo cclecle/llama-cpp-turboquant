@@ -55,6 +55,11 @@ GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 // returns false if the buffer allocation failed
 // ggml_gallocr_resrve_n_size writes the buffer sizes per galloc buffer that would be allocated by ggml_gallocr_reserve_n to sizes
 GGML_API bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
+// the key under which the next reserve stores its plan and alloc_graph looks plans up (the caller's buffer assignment
+// of the graph's nodes and leafs, e.g. a hash of the scheduler's backend ids): a plan is only reused for the same key
+GGML_API void ggml_gallocr_set_plan_key(ggml_gallocr_t galloc, uint64_t key);
+// diagnostic: why the last ggml_gallocr_alloc_graph check asked for a reallocation
+GGML_API const char * ggml_gallocr_realloc_reason(void);
 GGML_API void ggml_gallocr_reserve_n_size(
     ggml_gallocr_t galloc,
     struct ggml_cgraph * graph,
