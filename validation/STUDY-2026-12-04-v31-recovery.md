@@ -102,19 +102,26 @@ Trace after row 4 (`bash k1-builds.sh fn-xl-final.args mtpc v31dev`, against the
 - No logic error found by reading: the copies are queued on each device's compute stream before the graph, then synchronized; the CPU-computed inputs (per-layer token embeddings) already took an async path of the same kind before. The other change of this session that queues many async copies is row 2 (batched state reads / writes, async copies from / to pageable memory then one synchronize); it had 4 identical MTP loads before this build.
 - Decision: taken out of the build (the targets are met without it), kept as a patch. Open: a longer soak of both variants (`g2-determinism.sh`, with and without the patch) before it goes back in.
 
-## 5. Final state (2026-12-04, build with rows 1-5, async host inputs out)
+## 4b. A bug of row 4 found by the full test-backend-ops, fixed
+
+- `MUL_MAT_ID(type_a=iq1_m,type_b=f32,n_mats=4,n_used=2,b=0,m=64,n=16,k=768,...)` failed (ERR 0.47). The fallback path of `ggml_cuda_mul_mat_id` calls the mat-vec once per expert with a temporary src1 tensor on the stack: same tensor address, another data pointer, so the q8_1 cache returned the copy of the previous expert.
+- Fix: a mat-vec takes its copy from the cache only when its src1 is the src[1] of a MUL_MAT / MUL_MAT_ID node being computed (`ggml_cuda_q8_1_reuse_applies`), and the data pointer is part of the name. MUL_MAT_ID 1153 OK. Flash-Next texts and speeds unchanged (no-spec 23.10 ms/step md5 23406b06, MTP 33.61 / 45.16 ms/step md5 14697af4 / 087ec544).
+
+## 5. Final state (2026-12-04, build with rows 1-5 and the fix of 4b, async host inputs out)
 
 | | v30 | v31dev at the start | v31dev now |
 |---|---|---|---|
-| Flash-Next :XL MTP, pooled client-like (`p1-pooled.sh ... r1204b`) | 81.48 t/s, 37.0 ms/step, 3.01 tok/step, prefill 1,747 | (given) 71.3 t/s, 41.5 ms/step, 2.96, prefill 1,665 | 86.28 t/s, 35.6 ms/step, 3.07 tok/step, prefill 1,685 |
-| Flash-Next greedy no-spec (request 2) | 1,916 pp / 43.03 tg, 23.22 ms/step | 1,893 / 39.00, 25.61 | 1,903 / 43.02, 23.22 (md5 23406b06) |
-| Flash-Next greedy MTP request 1 | 96.99 t/s, 32.65 ms/step, 3.17 tok/step | 84.35, 37.66, 3.18 | 97.6 t/s, 33.7 ms/step, 3.29 tok/step |
-| Flash-Next greedy MTP request 2 | 108.15 t/s, 34.65, 3.75 | 71.29, 57.63, 4.11 | 112.0 t/s, 45.2, 5.07 |
+| Flash-Next :XL MTP, pooled client-like (`p1-pooled.sh ... r1204b`, run before the fix of 4b) | 81.48 t/s, 37.0 ms/step, 3.01 tok/step, prefill 1,747 | (given) 71.3 t/s, 41.5 ms/step, 2.96, prefill 1,665 | 86.28 t/s, 35.6 ms/step, 3.07 tok/step, prefill 1,685 |
+| Flash-Next greedy no-spec (request 2) | 1,916 pp / 43.03 tg, 23.22 ms/step | 1,893 / 39.00, 25.61 | 1,917 / 43.25, 23.10 (md5 23406b06) |
+| Flash-Next greedy MTP request 1 | 96.99 t/s, 32.65 ms/step, 3.17 tok/step | 84.35, 37.66, 3.18 | 97.9 t/s, 33.6 ms/step, 3.29 tok/step |
+| Flash-Next greedy MTP request 2 | 108.15 t/s, 34.65, 3.75 | 71.29, 57.63, 4.11 | 112.2 t/s, 45.2, 5.07 |
 | Flash-Next VRAM peak per card (pooled) | 31,444 MiB | 31,123 | 31,168 |
 | Qwen3.5-122B :XL no-spec (`ab.sh v31dev q35-xl-final-nospec.args X=0`) | (given) 2,070 / 42.9 | (given) 2,115 / 41.6 | 2,121 / 43.63, 22.90 ms/step |
 | Qwen3.5-122B :XL MTP (`ab.sh v31dev q35-xl-final.args X=0`) | (given) 61.2 t/s | (given) 60.5 | 62.2 / 62.5 t/s, 47.8 ms/step, 2.99 tok/step, VRAM 30,582 |
 
 - Determinism of the final build: 6 MTP loads, one text per request (`g2-determinism.sh a8 v31dev 6`), plus the greedy runs above.
+- After the fix of 4b the 122B checks were repeated (`G1_ARGS="q35-xl-final-nospec.args q35-xl-final.args" bash g1-greedy.sh q35b v31dev`): no-spec 2,132 / 43.96 (md5 e19fd889, as before the fix), MTP 62.17 / 62.54 t/s (md5 d09e5b25, as before).
+- Tests on the final build (`bash t1-tests.sh v31dev`): test-backend-ops 23,187 OK; failing: the known `MUL_MAT(type_a=f16,...,n=2105344,k=32)`, and `ARGMAX(type_a=q6_K,m=124160,k=2560)` in that run (ERR 0.026). `test-backend-ops -o ARGMAX` alone: 0, 3, 0 FAIL lines in three runs on v31dev, 4, 4, 4 on v30: the coarse argmax head on random data, not stable from run to run. test-llama-archs: 602 executed, 1 failed in that run (`mistral4` on Meta, 1.01e-04); two more runs passed all 602 (same case 3.59e-05 and 4.96e-05; the run before the fix of 4b also passed all 602): the case sits close to its tolerance with random weights.
 - VRAM over 6 greedy MTP requests on one load (`AB_REPEAT=6 G1_ARGS=fn-xl-final.args bash g1-greedy.sh vram v31dev v30`): v31dev 31,165 -> 31,173 MiB, v30 31,430 -> 31,433.
 - The second pooled run has v30 at 37.0 ms/step again (35.6 in the given figures), so compare the arms of one run only.
 
@@ -125,3 +132,5 @@ Trace after row 4 (`bash k1-builds.sh fn-xl-final.args mtpc v31dev`, against the
 3. Graph capture: upstream keys a captured graph by its first node, resets the warm-up on every batch size change (direct launches until two equal calls) and updates instances in place without a bound. The fork's one graph per token count (183f1db72), capture limit (64faa121e) and bounded hipGraphExecUpdate (8754b4362, the guard for the ROCm kernarg leak) are not in. Measured on the second greedy request: hipGraphInstantiate 6.5 per step (v30 3.7), hipGraphExecDestroy 6.3 (0.1), hipGraphExecUpdate 8.7 (7.4), direct launches 1,415 (608). VRAM grows 8 MiB over 6 requests (v30 3). Not touched: it needs a decision and a long-run VRAM watch.
 4. Left in the verify pass against v30: radix top-k of the indexer (8 kernels per QSA layer against 1, +107 dispatches per step), `k_get_rows_float` +100 dispatches, the mask compaction that rebuilds the sparse lists from the top-k mask (25 us per call, 0.3 ms per step). Verify batches of more than 8 tokens still run the dense WMMA kernel on an f16 copy of the whole cache.
 5. Prefill: pooled 1,685 against 1,747 t/s on v30 (-3.5%); greedy second request 1,903 against 1,916. The fork's sparse masked prefill attention (lists per 8 queries) has an upstream counterpart at (256, 256, 8, 8) that is not enabled on WMMA.
+6. Tests that are not stable from run to run on this rig: `ARGMAX(type_a=q6_K,m=124160,k=2560)` and `mistral4` on Meta in test-llama-archs (see section 5).
+7. The unexplained text of section 4 is not attributed. The final build gave one text per request on 6 loads plus 3 greedy runs, which does not exclude a rare event: a soak (`g2-determinism.sh`) should precede a deployment.
