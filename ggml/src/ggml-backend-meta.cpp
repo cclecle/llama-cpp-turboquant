@@ -3380,15 +3380,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         backend_ctx->uid         = cgraph->uid;
         backend_ctx->n_subgraphs = n_subgraphs;
 
-        if (max_tmp_size > backend_ctx->max_tmp_size) {
-            for (size_t j = 0; j < n_backends; j++) {
-                auto & bcj = backend_ctx->backend_configs[j];
-                for (size_t i = 0; i < backend_ctx->n_reduce_steps; i++) {
-                    bcj.bufs[i].reset(ggml_backend_alloc_buffer(bcj.backend, max_tmp_size));
-                }
-            }
-            backend_ctx->max_tmp_size = max_tmp_size;
-        }
+        // the generic all-reduce allocates its buffers when it first runs: a backend all-reduce never uses them
+        backend_ctx->max_tmp_size = std::max(backend_ctx->max_tmp_size, max_tmp_size);
 
         if (max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs) {
             backend_ctx->max_subgraphs = std::max(backend_ctx->max_subgraphs, n_subgraphs);
@@ -3459,8 +3452,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     auto set_tmp_data = [&](ggml_tensor * tensor, const size_t j, const size_t i_buf) {
         auto & bcj = backend_ctx->backend_configs[j];
         ggml_backend_buffer_ptr & buf_ptr = bcj.bufs[i_buf];
-        if (!buf_ptr || ggml_backend_buffer_get_size(buf_ptr.get()) < backend_ctx->max_tmp_size) {
-            buf_ptr.reset(ggml_backend_alloc_buffer(bcj.backend, backend_ctx->max_tmp_size));
+        const size_t need = ggml_nbytes(tensor);
+        if (!buf_ptr || ggml_backend_buffer_get_size(buf_ptr.get()) < need) {
+            buf_ptr.reset(ggml_backend_alloc_buffer(bcj.backend, need));
+            GGML_ASSERT(buf_ptr && "meta all-reduce: temporary buffer allocation failed");
         }
         tensor->buffer = buf_ptr.get();
         tensor->data   = ggml_backend_buffer_get_base(buf_ptr.get());

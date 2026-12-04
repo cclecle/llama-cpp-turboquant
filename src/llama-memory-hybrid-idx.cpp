@@ -495,7 +495,12 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
+        // a unified cache holds kv_size cells for all its sequences: at most kv_size/kpool pools plus a partial one per sequence,
+        // unless sequences share cells (seq_cp): such a ubatch grows the compute buffer when it comes
+        const bool all_seqs = idx->get_n_stream() > 1 || getenv("LLAMA_KPOOL_RESERVE_ALL_SEQS") != nullptr;
+        const uint64_t n_pool_max = all_seqs ?
+            uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max() :
+            uint64_t(idx->get_size() / mem->get_kpool()) + idx->get_n_seq_max();
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
