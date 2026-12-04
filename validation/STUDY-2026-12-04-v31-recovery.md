@@ -222,3 +222,15 @@ Re-run after the bench dir was restored at `/mnt/cache/bench` (final build, args
 | Flash-Next :M smoke, 8k request | 99.91 t/s, 200 of 300 tokens from drafts: 30.0 ms/step (v30 30.5), prefill 1,865 t/s (v30 1,722), peak 30,692 MiB, no suspicious log line |
 | TurboFable :HQ greedy | md5 07c66918 / 5acbd94c (6th load with these texts), 62.72 / 65.55 ms/step, 56.05 / 90.73 t/s, VRAM 21,270-21,304 |
 | Qwen3.5-122B :XL | no-spec md5 e19fd889, 2,172 pp / 44.01 t/s; MTP md5 d09e5b25, 63.60 / 64.25 t/s, 47.03 / 46.56 ms/step, prefill 1,868 / 1,997, VRAM 30,151 |
+
+Tests on the final build (chain `r8-final.sh`), and a crash they found in item 4:
+
+- `test-backend-ops` full, first GPU: 23,188 OK, only the known `MUL_MAT(type_a=f16,...,n=2105344,k=32)` fails. Second GPU: `MUL_MAT` 2,881 OK with the same single failure, `TOP_K` 538 OK, `FLASH_ATTN_EXT` 4,576 OK, `TOP_K_MASK` 40 OK, `MUL_MAT_ID` 1,153 OK.
+- `test-llama-archs` segfaulted in `ggml_cuda_staged_upload` (inside libamdhip64, case llama / Meta / MoE). Not a HIP fault: the staged upload kept the streams of destroyed backend contexts in its lists (the streams that ran graphs since the last upload, the uploads each stream has seen) and recorded an event on a freed stream. The test creates and frees many contexts; a server that frees a context (model unload, sleep) would have hit it too. v30 has the same code. Fix: `~ggml_backend_cuda_context` removes its streams from the lists (`ggml_cuda_staged_upload_forget`). With `GGML_CUDA_STAGED_UPLOAD=0` the test passed before the fix; after the fix all 602 pass.
+
+Closing numbers (build with items 1-4, 6, 7 and the stream fix; this supersedes the "NOT done" list above):
+
+- Gate after the fix (`g1-r8fix.log`): no-spec md5 029b27d6, 22.31 / 22.09 ms/step, prefill 1,735 / 2,033 t/s, VRAM 27,968 MiB; MTP md5 9594e813 / ce9152d4, 30.53 / 39.09 ms/step, 105.37 / 122.85 t/s, prefill 1,596 / 1,796, VRAM 30,646-30,650.
+- Pooled client-like A/B (`P1_BUILD_B=v31dev bash p1-pooled.sh v30 fn-xl-final.args r1204e X=0 X=0`, 6 requests per arm): v30 80.18 t/s, 37.7 ms/step, 3.03 tok/step, prefill 1,369 t/s, peak 31,444-31,458 MiB; v31dev 95.61 t/s, 31.8 ms/step, 3.04 tok/step, prefill 1,780 t/s, peak 30,639-30,645 MiB. v30's prefill in this run carries its slow-after-v31dev effect (1,747 in the runs of section 3); v31dev is above both figures.
+- Still not done: a determinism soak on the very last build (4-load soaks ran before item 7 and the stream fix; since then 3 Flash-Next loads and 1 TurboFable load gave the same texts), staged uploads and the band on single-GPU rungs, a long VRAM watch of the band (TurboFable +34 MiB between request 1 and 2).
+- `p1-pooled.sh` needs `openai_bench.py` in the bench dir: it is `scripts/fleet/openai_bench.py` of the tree, copied there by hand after the restore.
