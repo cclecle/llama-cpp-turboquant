@@ -58,6 +58,11 @@ end
 GDB
   sed -i -e '/^set confirm off$/r '$out/gdb.tmp $out/gdb.cmd
 fi
+# H3_BREAKS: more functions to count by call chain (space separated), e.g. ggml_backend_meta_buffer_set_tensor
+for f in ${H3_BREAKS:-}; do
+  printf 'break %s\ncommands\nsilent\nprintf "HIT %s 0\\n"\nbt 9\ncontinue\nend\n' $f $f > $out/gdb.tmp
+  sed -i -e '/^set confirm off$/r '$out/gdb.tmp $out/gdb.cmd
+done
 timeout -s INT $secs gdb -p $SRV -batch -nx -x $out/gdb.cmd > $out/gdb.out 2>&1
 wait $REQ
 kill -TERM -- -$SRV; sleep 10; kill -KILL -- -$SRV 2>/dev/null
@@ -67,7 +72,7 @@ chains = collections.Counter(); tens = collections.Counter()
 for blk in open(sys.argv[1], errors='ignore').read().split('HIT ')[1:]:
     head = blk.split('\n', 1)[0].split()
     frames = re.findall(r'^#\d+\s+(?:0x[0-9a-f]+ in )?([^\s(]+)', blk, re.M)
-    key = head[0] + ': ' + ' < '.join(f[-44:] for f in frames[1:8])
+    key = head[0][-28:] + ': ' + ' < '.join(f[-40:] for f in frames[1:8])
     chains[key] += 1; tens[key] += int(head[1])
 for k, v in chains.most_common(12):
     print('%4d calls, %6.0f tensors per call  %s' % (v, tens[k] / v, k))
