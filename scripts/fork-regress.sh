@@ -26,6 +26,9 @@
 #   DEVICES=ROCm0,ROCm1   restrict devices (an integrated GPU joining the split breaks tensor mode)
 #   NCMOE=N               also check CPU-MoE expert offload
 #   PPL_TOL=0.01          allowed relative perplexity drift (default 1%)
+#   SKIP_TBO=1            no test-backend-ops pass (a second model on the same build)
+#   SKIP_PPL=1            no perplexity checks (a model too slow to load 13 times: speculation only)
+#   SPEC_TYPE=draft-mtp   the draft type of the speculation checks (default draft-eagle)
 #
 set -u
 
@@ -138,7 +141,9 @@ echo "=== kernels: no NEW test-backend-ops failures ==="
 # Rather than pin a fragile count (it flaps 148-153 as borderline cases cross the tolerance), we
 # exclude exactly the unreachable class - FLASH_ATTN_EXT with prec=def - and require zero failures
 # anywhere else. That is stable AND strict: any failure outside that class is a genuine regression.
-if [ -x "$TBO" ]; then
+if [ -n "${SKIP_TBO:-}" ]; then
+    echo "  skipped (SKIP_TBO)"
+elif [ -x "$TBO" ]; then
     "$TBO" -b "${TBO_BACKEND:-ROCm0}" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' > "$TMP/tbo.txt"
     grep '^\[[A-Z_0-9]*\].*: FAIL$' "$TMP/tbo.txt" | grep -v 'prec=def' > "$TMP/tbo_real.txt" || true
     n_real=$(wc -l < "$TMP/tbo_real.txt")
@@ -159,6 +164,9 @@ head -c 8000 "${PPL_TEXT:-$BUILD/../README.md}" > "$TMP/ppl.txt" 2>/dev/null || 
 
 echo ""
 echo "=== compute layout must not change the result (perplexity, tol ${PPL_TOL}) ==="
+if [ -n "${SKIP_PPL:-}" ]; then
+    echo "  skipped (SKIP_PPL)"
+else
 # llama-perplexity runs with n_seq=4, so every check below also exercises the parallel-sequence
 # path through the tensor-split meta backend - which had two separate aborts under -nkvo before.
 ppl_close "tensor split == layer split"      -sm layer  -- -sm tensor
@@ -168,11 +176,12 @@ ppl_close "positional KV (-nckvc) crossing == in VRAM, tensor" -sm tensor -- -sm
 ppl_close "positional KV (-nckvc) crossing == in VRAM, layer"  -sm layer  -- -sm layer  --n-cpu-kv-cells 256
 ppl_close "n_seq>1 tensor+nkvo == layer"     -sm layer -nkvo -- -sm tensor -nkvo
 [ -n "${NCMOE:-}" ] && ppl_close "CPU-MoE offload == all on GPU" -sm tensor -- -sm tensor -ncmoe "$NCMOE"
+fi
 
 if [ -n "$DRAFT" ]; then
     echo ""
     echo "=== speculative decoding is lossless at temp 0 (must be byte-identical) ==="
-    SPEC="-md $DRAFT --spec-type draft-eagle -ngld 99"
+    SPEC="-md $DRAFT --spec-type ${SPEC_TYPE:-draft-eagle} -ngld 99"
     identical "draft n=1 == no draft"      $BASE -- $BASE $SPEC --spec-draft-n-max 1
     identical "draft n=8 == no draft"      $BASE -- $BASE $SPEC --spec-draft-n-max 8
     identical "draft n=8 == no draft (layer)" -sm layer -nkvo -- -sm layer -nkvo $SPEC --spec-draft-n-max 8
