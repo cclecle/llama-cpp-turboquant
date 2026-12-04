@@ -1613,6 +1613,25 @@ void ggml_cuda_q8_1_reuse_written(ggml_backend_cuda_context & ctx, const ggml_te
     }
 }
 
+bool ggml_cuda_q8_1_reuse_applies(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    if (!ctx.q8_1_reuse || ctx.q8_1_reuse->cgraph == nullptr || ctx.curr_stream_no != 0 || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // evenly strided rows: [n, 1, T] (a MUL_MAT_ID src1) and [n, T] share a copy
+    if (src1->nb[2] != src1->nb[1]*src1->ne[1] || src1->nb[3] != src1->nb[2]*src1->ne[2]) {
+        return false;
+    }
+    // only the src1 of a node being computed: the temporary tensors of an op (a slice per expert) have no stable name
+    const ggml_cgraph * cgraph = ctx.q8_1_reuse->cgraph;
+    for (int j = ctx.q8_1_reuse->i_node; j < cgraph->n_nodes && j <= ctx.q8_1_reuse->i_node + 8; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && n->src[1] == src1) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void * ggml_cuda_q8_1_reuse_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const size_t q8_1_size, bool & inserted) {
     if (!ctx.q8_1_reuse) {
         ctx.q8_1_reuse = std::make_unique<ggml_cuda_q8_1_reuse>();
@@ -1626,7 +1645,7 @@ void * ggml_cuda_q8_1_reuse_get(ggml_backend_cuda_context & ctx, const ggml_tens
 
     ggml_cuda_q8_1_reuse::entry * entry = nullptr;
     for (auto & e : reuse.entries) {
-        if (e.valid && e.root == src1_root && e.offs == src1_offs && e.ne0 == ne10 && e.nrows == nrows &&
+        if (e.valid && e.root == src1_root && e.offs == src1_offs && e.data == src1->data && e.ne0 == ne10 && e.nrows == nrows &&
                 (nrows == 1 || e.row_stride == src1->nb[1])) {
             entry = &e;
             break;
@@ -1655,6 +1674,7 @@ void * ggml_cuda_q8_1_reuse_get(ggml_backend_cuda_context & ctx, const ggml_tens
         entry->valid      = true;
         entry->root       = src1_root;
         entry->offs       = src1_offs;
+        entry->data       = src1->data;
         entry->ne0        = ne10;
         entry->nrows      = nrows;
         entry->row_stride = src1->nb[1];
@@ -1845,12 +1865,11 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  q8_1_size   = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
 
-    // The q8_1 copy of an F32 src1 on the main stream is shared with the other mat-vecs that read it, see q8-1-reuse.cuh.
-    // With evenly strided rows [n, 1, T] (a MUL_MAT_ID src1) and [n, T] share a copy.
+    // the q8_1 copy of src1 is shared with the other mat-vecs that read it, see q8-1-reuse.cuh
     ggml_cuda_pool_alloc<char> src1_q8_1_tmp(ctx.pool());
     char * src1_q8_1 = nullptr;
     bool   quantize  = true;
-    if (src1->type == GGML_TYPE_F32 && ctx.curr_stream_no == 0 && src1->nb[2] == src1->nb[1]*ne11 && src1->nb[3] == src1->nb[2]*ne12) {
+    if (ggml_cuda_q8_1_reuse_applies(ctx, src1)) {
         src1_q8_1 = (char *) ggml_cuda_q8_1_reuse_get(ctx, src1, q8_1_size, quantize);
     } else {
         src1_q8_1 = src1_q8_1_tmp.alloc(q8_1_size);

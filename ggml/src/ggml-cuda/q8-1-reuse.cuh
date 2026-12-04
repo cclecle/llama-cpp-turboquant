@@ -12,6 +12,7 @@ struct ggml_cuda_q8_1_reuse {
         bool                valid      = false;
         const ggml_tensor * root       = nullptr;
         size_t              offs       = 0;
+        const void *        data       = nullptr;
         int64_t             ne0        = 0;
         int64_t             nrows      = 0;
         size_t              row_stride = 0;
@@ -96,6 +97,9 @@ void ggml_cuda_q8_1_reuse_set_node(ggml_backend_cuda_context & ctx, const ggml_c
 
 // node writes its output: a copy into a view or an in-place op changes the data under the copies of the tensor it writes into, they are forgotten
 void ggml_cuda_q8_1_reuse_written(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+
+// whether the mat-vec that reads src1 takes its q8_1 copy from the cache: an F32 src1 of a node being computed, on the main stream
+bool ggml_cuda_q8_1_reuse_applies(ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
 
 // The copy of src1 (q8_1_size bytes). inserted: there was none, the caller has to write it.
 void * ggml_cuda_q8_1_reuse_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, size_t q8_1_size, bool & inserted);

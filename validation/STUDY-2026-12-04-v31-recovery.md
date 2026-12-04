@@ -10,6 +10,7 @@ Start (given): pooled client-like v30 82.6 t/s / 35.6 ms/step / 2.94 tok/step / 
 - `k2_passes.py <label>=<prof dir>...` : per step, wall / busy / idle / dispatches of the big passes (verify or decode) and of the small ones (drafts), idle between passes; `K2_KERNELS=big|small` lists the kernels of one pass type.
 - `k3_seq.py <prof dir> [first] [count]` : the pass sequence (gap before, wall, busy, dispatches).
 - `g1-greedy.sh <tag> <build>...` : ab.sh greedy runs, no-spec then MTP, into `g1-<tag>.log`.
+- `g2-determinism.sh <tag> <build> [loads]` : the greedy MTP run over several loads, distinct md5 per request at the end; `G2_STRESS=n` adds n busy loops on the server's cores.
 - `dp2.sh` : decode-profile.sh with `DP_REPEAT` requests per load (`k1-builds.sh` uses it, `K1_REPEAT=2` analyses the second request).
 - `k4_gaps.py` : idle gaps by size and the big passes grouped by dispatch count (long verify batches, slow passes).
 - `k5_hipcalls.py` : the host's HIP calls per step (needs `K1_HIP=1`); `k6_apiseq.py` : the HIP call sequence of a mostly idle pass; `k7_bursts.py` : runs of blocking host copies.
@@ -93,3 +94,34 @@ Pooled A/B after row 3 (`P1_BUILD_B=v31dev bash p1-pooled.sh v30 fn-xl-final.arg
 
 Trace after row 4 (`bash k1-builds.sh fn-xl-final.args mtpc v31dev`, against the v30 trace of section 2): wall 39.76 vs 38.27 ms/step traced, GPU busy 24.66 vs 24.79, verify pass 31.0 vs 30.65 ms (3,011 vs 2,618 dispatches). What is left in the verify pass: the radix top-k (4 select + 4 histogram kernels per QSA layer against one `top_k_row`, +107 dispatches), `k_get_rows_float` +100, the mask compaction for the sparse lists (296 us per step, 25 us per call). On the draft side every input of every pass is one blocking upload: `ggml_backend_sched_copy_input` -> meta `set_tensor` (h3-statecalls.sh with `H3_BREAKS=ggml_backend_meta_buffer_set_tensor`): an 11-copy pass of 0.57 ms before each verify, the draft passes 1.31-1.37 ms against 1.22 on v30.
 
+## 4. Tried and taken out: async host inputs through the meta backend
+
+- What: upstream's scheduler copies the host inputs of a split with `set_tensor_async` and synchronizes once (`fast_async_host_input`), but excludes the meta backend, so under `-sm tensor` every graph input is a blocking copy per device (the fork's staged uploads addressed the same cost). The change let the meta backend take that path (caps from the devices, `set_tensor_async` falling back to a synchronized blocking write for the layouts it does not queue). Patch: `validation/v31-patches/meta-async-host-inputs.patch`.
+- Speed (greedy, same texts): no-spec 23.22 -> 22.64 ms/step (44.1 t/s), prefill 1,903 -> 1,922; MTP request 1 33.67 -> 31.94 ms/step (103.0 t/s), request 2 45.13 -> 43.4 (116.6 t/s).
+- Determinism: the first MTP load of that build gave another text (md5 42cb6675 / 6a0089e1 against 14697af4 / 087ec544). The next 16 loads gave the reference text: 1 + 4 + 6 plain loads, 5 loads under `G2_STRESS=6`, 1 load after a no-spec load. Not reproduced, cause not found. The no-spec text never changed.
+- No logic error found by reading: the copies are queued on each device's compute stream before the graph, then synchronized; the CPU-computed inputs (per-layer token embeddings) already took an async path of the same kind before. The other change of this session that queues many async copies is row 2 (batched state reads / writes, async copies from / to pageable memory then one synchronize); it had 4 identical MTP loads before this build.
+- Decision: taken out of the build (the targets are met without it), kept as a patch. Open: a longer soak of both variants (`g2-determinism.sh`, with and without the patch) before it goes back in.
+
+## 5. Final state (2026-12-04, build with rows 1-5, async host inputs out)
+
+| | v30 | v31dev at the start | v31dev now |
+|---|---|---|---|
+| Flash-Next :XL MTP, pooled client-like (`p1-pooled.sh ... r1204b`) | 81.48 t/s, 37.0 ms/step, 3.01 tok/step, prefill 1,747 | (given) 71.3 t/s, 41.5 ms/step, 2.96, prefill 1,665 | 86.28 t/s, 35.6 ms/step, 3.07 tok/step, prefill 1,685 |
+| Flash-Next greedy no-spec (request 2) | 1,916 pp / 43.03 tg, 23.22 ms/step | 1,893 / 39.00, 25.61 | 1,903 / 43.02, 23.22 (md5 23406b06) |
+| Flash-Next greedy MTP request 1 | 96.99 t/s, 32.65 ms/step, 3.17 tok/step | 84.35, 37.66, 3.18 | 97.6 t/s, 33.7 ms/step, 3.29 tok/step |
+| Flash-Next greedy MTP request 2 | 108.15 t/s, 34.65, 3.75 | 71.29, 57.63, 4.11 | 112.0 t/s, 45.2, 5.07 |
+| Flash-Next VRAM peak per card (pooled) | 31,444 MiB | 31,123 | 31,168 |
+| Qwen3.5-122B :XL no-spec (`ab.sh v31dev q35-xl-final-nospec.args X=0`) | (given) 2,070 / 42.9 | (given) 2,115 / 41.6 | 2,121 / 43.63, 22.90 ms/step |
+| Qwen3.5-122B :XL MTP (`ab.sh v31dev q35-xl-final.args X=0`) | (given) 61.2 t/s | (given) 60.5 | 62.2 / 62.5 t/s, 47.8 ms/step, 2.99 tok/step, VRAM 30,582 |
+
+- Determinism of the final build: 6 MTP loads, one text per request (`g2-determinism.sh a8 v31dev 6`), plus the greedy runs above.
+- VRAM over 6 greedy MTP requests on one load (`AB_REPEAT=6 G1_ARGS=fn-xl-final.args bash g1-greedy.sh vram v31dev v30`): v31dev 31,165 -> 31,173 MiB, v30 31,430 -> 31,433.
+- The second pooled run has v30 at 37.0 ms/step again (35.6 in the given figures), so compare the arms of one run only.
+
+## 6. Open items
+
+1. Async host inputs through the meta backend (section 4): about -0.6 ms per no-spec step and -1.7 ms per MTP step, one unexplained different text in 17 loads. Needs a soak with and without the patch.
+2. Upstream 7df8b876b restores the speculative checkpoint and replays the accepted prefix after every partially accepted draft longer than n_rs_seq; v30 did so only for rollbacks longer than n_rs_seq. More checkpoint restores and replay batches than v30 on n-gram heavy text. A checkpoint read or restore is now about 35 ms (181 ranges, 5,616 pieces, 123 MiB); folding the interleaved pieces of a range into one strided copy per device would cut the piece count 15x.
+3. Graph capture: upstream keys a captured graph by its first node, resets the warm-up on every batch size change (direct launches until two equal calls) and updates instances in place without a bound. The fork's one graph per token count (183f1db72), capture limit (64faa121e) and bounded hipGraphExecUpdate (8754b4362, the guard for the ROCm kernarg leak) are not in. Measured on the second greedy request: hipGraphInstantiate 6.5 per step (v30 3.7), hipGraphExecDestroy 6.3 (0.1), hipGraphExecUpdate 8.7 (7.4), direct launches 1,415 (608). VRAM grows 8 MiB over 6 requests (v30 3). Not touched: it needs a decision and a long-run VRAM watch.
+4. Left in the verify pass against v30: radix top-k of the indexer (8 kernels per QSA layer against 1, +107 dispatches per step), `k_get_rows_float` +100 dispatches, the mask compaction that rebuilds the sparse lists from the top-k mask (25 us per call, 0.3 ms per step). Verify batches of more than 8 tokens still run the dense WMMA kernel on an f16 copy of the whole cache.
+5. Prefill: pooled 1,685 against 1,747 t/s on v30 (-3.5%); greedy second request 1,903 against 1,916. The fork's sparse masked prefill attention (lists per 8 queries) has an upstream counterpart at (256, 256, 8, 8) that is not enabled on WMMA.
