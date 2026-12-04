@@ -1707,7 +1707,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     hit->used = ++buf_ctx->ss_clock;
 
     ggml_backend_meta_split_state ret = hit->ss;
-    GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_NONE);
 #ifndef NDEBUG
     if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
         int64_t ne_ret = 0;
