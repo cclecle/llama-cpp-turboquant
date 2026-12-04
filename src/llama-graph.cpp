@@ -2807,7 +2807,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
         //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
         //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
-        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+        // under -sm tensor the rescaling is skipped, the row max would need a cross-device reduction
+        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16 &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
 
         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
 
