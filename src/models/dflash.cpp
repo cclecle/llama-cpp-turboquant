@@ -332,6 +332,12 @@ void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_te
         }
         ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, k_idxs, il));
         ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, v_idxs, il));
+
+        // the base cache may be positionally split, the cells past the split point go to the host bank
+        if (!is_swa && inp_attn_iswa->get_k_idxs_host()) {
+            ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, inp_attn_iswa->get_k_idxs_host(), il, 1));
+            ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, inp_attn_iswa->get_v_idxs_host(), il, 1));
+        }
     } else {
         // rotate K/V into the cache's rotated space
         if (inp_attn->self_k_rot[il]) {
@@ -342,6 +348,11 @@ void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_te
         }
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
+
+        if (inp_attn->get_k_idxs_host()) {
+            ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs_host(), il, 1));
+            ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs_host(), il, 1));
+        }
     }
 }
 

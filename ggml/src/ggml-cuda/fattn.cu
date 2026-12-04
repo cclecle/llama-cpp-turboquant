@@ -1,5 +1,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
+#include "fattn-mla-decode.cuh"
+#include "fattn-mla-prefill.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
@@ -280,7 +282,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
     // a mask with a head dimension is not shared by the Q heads of a K/V head
-    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    bool use_gqa_opt = ggml_cuda_fattn_has_shared_mask(dst) && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -389,7 +391,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
             GGML_ASSERT(V->ne[0] == 128);
             float max_bias = 0.0f;
             memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
-            const bool use_gqa_opt = mask && max_bias == 0.0f;
+            const bool use_gqa_opt = (mask || ggml_cuda_fattn_kq_derived(dst)) && max_bias == 0.0f;
             GGML_ASSERT(use_gqa_opt);
             GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
             const int gqa_ratio = Q->ne[2] / K->ne[2];
@@ -411,7 +413,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
                 float max_bias = 0.0f;
                 memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
-                const bool use_gqa_opt = mask && max_bias == 0.0f;
+                const bool use_gqa_opt = (mask || ggml_cuda_fattn_kq_derived(dst)) && max_bias == 0.0f;
                 GGML_ASSERT(use_gqa_opt);
                 GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
                 const int gqa_ratio = Q->ne[2] / K->ne[2];
@@ -430,7 +432,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
             float max_bias = 0.0f;
             memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
-            const bool use_gqa_opt = mask && max_bias == 0.0f;
+            const bool use_gqa_opt = (mask || ggml_cuda_fattn_kq_derived(dst)) && max_bias == 0.0f;
             GGML_ASSERT(use_gqa_opt);
 
             GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -621,6 +623,8 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_MLA_DECODE  = 500,
+    BEST_FATTN_KERNEL_MLA_PREFILL = 600,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -641,7 +645,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_impl(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -667,10 +671,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    // A derived kq mask replaces the mask tensor. It is not combined with kv_rows, a bias, the sparse K/V set or ALiBi.
+    const bool kq_derived = ggml_cuda_fattn_kq_derived(dst);
+    if (kq_derived && (mask || !dst->src[10] || kv_rows || ggml_flash_attn_ext_has_bias(dst) ||
+            ggml_get_op_params_i32(dst, 4) > 0 || max_bias != 0.0f || Q->ne[3] != 1)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
+    bool gqa_opt_applies = gqa_ratio >= 2 && ggml_cuda_fattn_has_shared_mask(dst) && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -710,9 +721,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             if (V->ne[0] != 256 || !gqa_opt_applies) {
                 return BEST_FATTN_KERNEL_NONE;
             }
+#ifdef GGML_USE_HIP
+            // With --split-mode tensor the Q heads are spread over the devices, the GQA ratio per device can be 16.
+            // RDNA runs this shape on the tile kernel, which has an ncols2 = 16 variant. The mma kernel has none.
+            if (gqa_ratio % 32 != 0 && (gqa_ratio % 16 != 0 || amd_mfma_available(cc))) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+#else
             if (gqa_ratio % 32 != 0) {
                 return BEST_FATTN_KERNEL_NONE;
             }
+#endif // GGML_USE_HIP
             break;
         case 512:
             if (V->ne[0] != K->ne[0]) {
@@ -782,6 +801,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_VEC;
         }
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+    }
+
+    // RDNA4 decode-only MLA kernel: one block covers all Q heads, each KV row is fetched once and V aliases the first DV dims of K.
+    // Only for q8_0, where K is read natively instead of converting the whole KV cache to f16. For f16 K the tile kernel is faster.
+    if (GGML_CUDA_CC_IS_RDNA4(cc) && K->ne[0] == 576 && V->ne[0] == 512 &&
+            Q->ne[1] == 1 && K->ne[2] == 1 && gqa_ratio == 20 && gqa_opt_applies && mask &&
+            !dst->src[4] && K->ne[1] % MLA_DEC_KQ_TILE == 0 && K->type == GGML_TYPE_Q8_0) {
+        return BEST_FATTN_KERNEL_MLA_DECODE;
+    }
+
+    // RDNA4 prefill MLA kernel (WMMA): needs enough query rows to fill a tile, the tile kernel that otherwise runs this shape uses no matrix cores.
+    if (GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_mla_prefill_enabled() &&
+            K->ne[0] == 576 && V->ne[0] == 512 &&
+            Q->ne[1] >= MLA_PRE_BR && K->ne[2] == 1 && gqa_ratio == 20 &&
+            !dst->src[4] && K->ne[1] % MLA_PRE_BC == 0 && mask && mask->ne[2] == 1) {
+        return BEST_FATTN_KERNEL_MLA_PREFILL;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
@@ -862,7 +897,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
     // The WMMA kernel is still much faster than the tile kernel for this case:
-    if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
+    if (amd_wmma_available(cc) && !mask && !kq_derived && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
@@ -883,6 +918,31 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel_impl(device, dst);
+    if (kernel == BEST_FATTN_KERNEL_NONE) {
+        return kernel;
+    }
+
+    // The log-sum-exp output is written by the combine kernel, the stream-k mma kernel does not go through it.
+    const bool lse_needs_tile = dst->src[8] && kernel == BEST_FATTN_KERNEL_MMA_F16;
+    // Only the mma and the tile kernels implement a derived kq mask.
+    const bool kq_derived_needs_tile = ggml_cuda_fattn_kq_derived(dst) && kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_TILE;
+
+    if (lse_needs_tile || kq_derived_needs_tile) {
+        const ggml_tensor * Q = dst->src[0];
+        const ggml_tensor * K = dst->src[1];
+
+        // The tile kernel does not read K/V through kv_rows without a bias. For DKQ=576 it only has the ncols2 = 4 and 16 variants.
+        if (dst->src[5] || (Q->ne[0] == 576 && (Q->ne[2] / K->ne[2]) % 4 != 0)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_TILE;
+    }
+
+    return kernel;
+}
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -901,8 +961,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
         case BEST_FATTN_KERNEL_MMA_F16:
+        case BEST_FATTN_KERNEL_MLA_PREFILL:
             need_f16_K = true;
             need_f16_V = true;
+            break;
+        case BEST_FATTN_KERNEL_MLA_DECODE:
+            // q8_0 K is read in place, V is never read
+            need_f16_K = K->type != GGML_TYPE_Q8_0;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
@@ -932,6 +997,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_MLA_DECODE:
+            ggml_cuda_flash_attn_ext_mla_decode(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_MLA_PREFILL:
+            ggml_cuda_flash_attn_ext_mla_prefill(ctx, dst);
             break;
     }
 }

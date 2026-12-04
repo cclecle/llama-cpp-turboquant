@@ -248,6 +248,174 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+// One block per row for rows of up to TOP_K_ROW_THREADS*e_max columns: the row is loaded once as order-preserving keys, four 8-bit radix passes find the k-th largest key.
+// The selected columns are written in ascending order, ties at the threshold take the lowest columns.
+// Warp w owns the columns [w*e*warp_size, (w+1)*e*warp_size), element i of a lane is column w*e*warp_size + i*warp_size + lane (e = ceil(ncols / TOP_K_ROW_THREADS)).
+#define TOP_K_ROW_THREADS 1024
+
+template <int e_max>
+static __global__ void __launch_bounds__(TOP_K_ROW_THREADS, 1) top_k_row(
+        const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = TOP_K_ROW_THREADS / warp_size;
+    constexpr int NBINS     = 256;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+
+    const float * row_src = src + (size_t) blockIdx.x * ncols;
+    int         * row_dst = dst + (size_t) blockIdx.x * k;
+
+    __shared__ int hist[nwarps][NBINS];
+    __shared__ int bins[NBINS];
+    __shared__ int warp_counts[nwarps];
+    __shared__ int s_bin;
+    __shared__ int s_rank;
+
+    const int e    = (ncols + TOP_K_ROW_THREADS - 1) / TOP_K_ROW_THREADS;
+    const int base = warp*e*warp_size + lane;
+
+    uint32_t key[e_max];
+#pragma unroll
+    for (int i = 0; i < e_max; ++i) {
+        const int col = base + i*warp_size;
+        key[i] = i < e && col < ncols ? top_k_float_to_ordered(row_src[col]) : 0;
+    }
+    const auto valid = [&](const int i) {
+        return i < e && base + i*warp_size < ncols;
+    };
+
+    // the k-th largest key, 8 bits per pass; rank = how many keys equal to the prefix so far are still needed
+    uint32_t prefix = 0;
+    uint32_t pmask  = 0;
+    int      rank   = k;
+    for (int shift = 32 - 8; shift >= 0; shift -= 8) {
+        for (int j = tid; j < nwarps*NBINS; j += TOP_K_ROW_THREADS) {
+            (&hist[0][0])[j] = 0;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < e_max; ++i) {
+            if (valid(i) && (key[i] & pmask) == prefix) {
+                atomicAdd(&hist[warp][(key[i] >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+        if (tid < NBINS) {
+            int c = 0;
+#pragma unroll
+            for (int w = 0; w < nwarps; ++w) {
+                c += hist[w][tid];
+            }
+            bins[tid] = c;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            // lane l holds the bins 255 - l*per_lane ... from the top; the crossing lane walks its bins
+            constexpr int per_lane = NBINS / warp_size;
+            int local[per_lane];
+            int sum = 0;
+#pragma unroll
+            for (int j = 0; j < per_lane; ++j) {
+                local[j] = bins[NBINS - 1 - (lane*per_lane + j)];
+                sum += local[j];
+            }
+            const int incl = warp_prefix_inclusive_sum<int, warp_size>(sum);
+            const int excl = incl - sum;
+            if (excl < rank && rank <= incl) {
+                int acc = excl;
+#pragma unroll
+                for (int j = 0; j < per_lane; ++j) {
+                    if (acc + local[j] >= rank) {
+                        s_bin  = NBINS - 1 - (lane*per_lane + j);
+                        s_rank = rank - acc;
+                        break;
+                    }
+                    acc += local[j];
+                }
+            }
+        }
+        __syncthreads();
+        prefix |= (uint32_t) s_bin << shift;
+        pmask  |= (uint32_t) (NBINS - 1) << shift;
+        rank    = s_rank;
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;
+
+    const ggml_cuda_thread_mask_t lanes_below = (((ggml_cuda_thread_mask_t) 1) << lane) - 1;
+
+    // the ties before each warp (column order), then the selected columns before each warp
+    int n_eq = 0;
+#pragma unroll
+    for (int i = 0; i < e_max; ++i) {
+        n_eq += ggml_cuda_popc(ggml_cuda_ballot(valid(i) && key[i] == thr));
+    }
+    if (lane == 0) {
+        warp_counts[warp] = n_eq;
+    }
+    __syncthreads();
+    int eq_run = 0;
+    for (int w = 0; w < warp; ++w) {
+        eq_run += warp_counts[w];
+    }
+    __syncthreads();
+
+    const int eq_base = eq_run;
+    int n_sel = 0;
+#pragma unroll
+    for (int i = 0; i < e_max; ++i) {
+        const bool     eq    = valid(i) && key[i] == thr;
+        const ggml_cuda_thread_mask_t m_eq  = ggml_cuda_ballot(eq);
+        const bool     sel   = (valid(i) && key[i] > thr) || (eq && eq_run + ggml_cuda_popc(m_eq & lanes_below) < rank);
+        n_sel  += ggml_cuda_popc(ggml_cuda_ballot(sel));
+        eq_run += ggml_cuda_popc(m_eq);
+    }
+    if (lane == 0) {
+        warp_counts[warp] = n_sel;
+    }
+    __syncthreads();
+    int pos = 0;
+    for (int w = 0; w < warp; ++w) {
+        pos += warp_counts[w];
+    }
+
+    eq_run = eq_base;
+#pragma unroll
+    for (int i = 0; i < e_max; ++i) {
+        const bool     eq    = valid(i) && key[i] == thr;
+        const ggml_cuda_thread_mask_t m_eq  = ggml_cuda_ballot(eq);
+        const bool     sel   = (valid(i) && key[i] > thr) || (eq && eq_run + ggml_cuda_popc(m_eq & lanes_below) < rank);
+        const ggml_cuda_thread_mask_t m_sel = ggml_cuda_ballot(sel);
+        if (sel) {
+            row_dst[pos + ggml_cuda_popc(m_sel & lanes_below)] = base + i*warp_size;
+        }
+        pos    += ggml_cuda_popc(m_sel);
+        eq_run += ggml_cuda_popc(m_eq);
+    }
+}
+
+bool ggml_cuda_top_k_rows(const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream) {
+    const int e = (ncols + TOP_K_ROW_THREADS - 1) / TOP_K_ROW_THREADS;
+    if (e > 64) {
+        return false;
+    }
+    const dim3 grid(nrows);
+    const dim3 block(TOP_K_ROW_THREADS);
+    if (e <= 8) {
+        top_k_row<8><<<grid, block, 0, stream>>>(src, dst, ncols, k);
+    } else if (e <= 16) {
+        top_k_row<16><<<grid, block, 0, stream>>>(src, dst, ncols, k);
+    } else if (e <= 32) {
+        top_k_row<32><<<grid, block, 0, stream>>>(src, dst, ncols, k);
+    } else {
+        top_k_row<64><<<grid, block, 0, stream>>>(src, dst, ncols, k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {

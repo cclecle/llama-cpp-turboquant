@@ -1565,6 +1565,9 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    // tiered experts (moe-tiered.cuh): per-expert base addresses of x / gate for MUL_MAT_ID, used instead of x + expert*stride_channel_x
+    const void * const * x_table = nullptr;
+    const void * const * gate_table = nullptr;
 };
 
 struct ggml_cuda_kernel_launch_params {

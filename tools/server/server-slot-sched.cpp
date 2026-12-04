@@ -10,7 +10,7 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool full_seq_only) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -20,11 +20,14 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     const llama_pos pos_eval = res.pos_next - (has_new_tokens ? 0 : 1);
 
     // a state or a checkpoint is useful when its pos_min is below this threshold
-    const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
+    // a memory without partial removal cannot drop the positions from pos_eval on, whatever its window
+    const auto pos_min_thold = std::max(0, n_swa > 0 && !full_seq_only ? pos_eval - n_swa + 2 : pos_eval);
 
     if (pos_min < pos_min_thold) {
         return res;
     }
+
+    const int32_t n_tokens_max = n_prefix - (has_new_tokens ? 0 : 1);
 
     // search for a context checkpoint
     const auto it = std::find_if(
@@ -32,6 +35,12 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
         checkpoints.rend(),
         [&](const auto & ckpt) {
             const auto & cur = *ckpt;
+            if (full_seq_only) {
+                // the newest checkpoint that holds only shared tokens, the tokens after it are processed again
+                // at least one token must be left to process [TAG_PROMPT_LOGITS]
+                SRV_TRC("checking checkpoint with n_tokens = %" PRId64 " against %d...\n", cur.n_tokens, n_tokens_max);
+                return cur.n_tokens <= n_tokens_max;
+            }
             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
             SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
@@ -50,9 +59,14 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 
     const auto & cur = **it;
 
-    res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
-    res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
-    res.ckpt     = *it;
+    if (full_seq_only) {
+        res.n_past   = (int32_t) cur.n_tokens;
+        res.pos_next = tokens.pos_next(res.n_past);
+    } else {
+        res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
+        res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
+    }
+    res.ckpt = *it;
 
     return res;
 }
@@ -314,7 +328,7 @@ void server_prompt_cache::update() {
 static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
-        if (!slot.is_processing && slot.id != exclude_id_slot) {
+        if (!slot.is_busy() && slot.id != exclude_id_slot) {
             free_slots.push_back(&slot);
         }
     }
@@ -359,7 +373,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
         if (ret) {
             // a busy slot is returned untouched, the caller defers the task
-            if (ret->is_processing) {
+            if (ret->is_busy()) {
                 return { ret->id, false };
             }
 
@@ -377,8 +391,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // skip the slot if it is not available
-            if (slot.is_processing) {
-                SLT_TRC(slot, " - skipping, is_processing = %d\n", slot.is_processing);
+            if (slot.is_busy()) {
+                SLT_TRC(slot, " - skipping, is_processing = %d, is_io_busy = %d\n", slot.is_processing, slot.is_io_busy);
                 continue;
             }
 

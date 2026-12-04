@@ -66,6 +66,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--yarn-beta-slow N` | YaRN: high correction dim or alpha (default: -1.00)<br/>(env: LLAMA_ARG_YARN_BETA_SLOW) |
 | `--yarn-beta-fast N` | YaRN: low correction dim or beta (default: -1.00)<br/>(env: LLAMA_ARG_YARN_BETA_FAST) |
 | `-kvo, --kv-offload, -nkvo, --no-kv-offload` | whether to enable KV cache offloading (default: enabled)<br/>(env: LLAMA_ARG_KV_OFFLOAD) |
+| `-nckvl, --n-cpu-kv-layers N` | keep the KV cache of the first N layers in host RAM instead of VRAM (default: 0). A hybrid alternative to the all-or-nothing `--no-kv-offload`: fill whatever VRAM is left with KV and spill only the remainder to host RAM.<br/>(env: LLAMA_ARG_N_CPU_KV_LAYERS) |
+| `--op-offload-min-batch N` | minimum batch size for an op with host RAM weights to be offloaded to the GPU (default: 32). Only applies to weights kept on the CPU by `-ot` or a partial `-ngl`; below it the op runs on the CPU. Measured on gfx1201 with MoE experts on the CPU, the CPU stays faster up to ~400 tokens. Keep this at or below `--ubatch-size`, else all prompt processing for those weights runs on the CPU.<br/>(env: LLAMA_ARG_OP_OFFLOAD_MIN_BATCH) |
 | `--repack, -nr, --no-repack` | whether to enable weight repacking (default: enabled)<br/>(env: LLAMA_ARG_REPACK) |
 | `--no-host` | bypass host buffer allowing extra buffers to be used<br/>(env: LLAMA_ARG_NO_HOST) |
 | `-ctk, --cache-type-k TYPE` | KV cache data type for K<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_CACHE_TYPE_K) |
@@ -113,6 +115,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-lv, --verbosity, --log-verbosity N` | Set the verbosity threshold. Messages with a higher verbosity will be ignored. Values:<br/> - 0: generic output<br/> - 1: error<br/> - 2: warning<br/> - 3: info<br/> - 4: trace (more info)<br/> - 5: debug<br/>(default: 3)<br/><br/>(env: LLAMA_ARG_LOG_VERBOSITY) |
 | `--log-prefix, --no-log-prefix` | Enable prefix in log messages<br/>(env: LLAMA_ARG_LOG_PREFIX) |
 | `--log-timestamps, --no-log-timestamps` | Enable timestamps in log messages<br/>(env: LLAMA_ARG_LOG_TIMESTAMPS) |
+| `--spec-draft-kv-offload, -kvod, --kv-offload-draft <0\|1>` | keep the draft model's KV cache in VRAM, independently of `--no-kv-offload`/`--n-cpu-kv-layers` (default: 1). A draft head is tiny but runs several sequential decodes per target step, so moving its KV to host RAM costs far more latency than the VRAM it saves.<br/>(env: LLAMA_ARG_SPEC_DRAFT_KV_OFFLOAD) |
 | `--spec-draft-type-k, -ctkd, --cache-type-k-draft TYPE` | KV cache data type for K for the draft model<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K) |
 | `--spec-draft-type-v, -ctvd, --cache-type-v-draft TYPE` | KV cache data type for V for the draft model<br/>allowed values: f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1<br/>(default: f16)<br/>(env: LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V) |
 
@@ -166,6 +169,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--kv-unified-per-slot N` | context limit per parallel slot (default: unset, behavior unchanged).<br/>when set without -c/--ctx-size, the shared KV pool is sized to n_parallel*N<br/>(env: LLAMA_ARG_KV_UNIFIED_PER_SLOT) |
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
+| `--mtmd-checkpoints, --no-mtmd-checkpoints` | allow context checkpoints on batches that processed image/audio chunks (default: disabled)<br/>without them, a restored multimodal prompt on an SWA or hybrid model finds no checkpoint to roll back to and falls back to re-processing the whole prompt. off by default because the checkpoint selection compares positions against token counts, which differ for M-RoPE models<br/>(env: LLAMA_ARG_MTMD_CHECKPOINTS) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
@@ -270,6 +274,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
 | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
 | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
+| `--spec-draft-n-min-adaptive N` | minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE) |
 | `--spec-synth-len L` | target mean synthetic acceptance length, including the target token (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_LEN) |
 | `--spec-synth-rates P0,P1,...` | comma-separated unconditional per-position synthetic acceptance probabilities (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_RATES) |
 | `--spec-draft-p-split, --draft-p-split P` | speculative decoding split probability (default: 0.10)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT) |
@@ -279,7 +284,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
 | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
 | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
-| `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
+| `--spec-type none,draft-simple,draft-eagle3,draft-eagle,draft-mtp,draft-mtp-adaptive,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none). `draft-eagle` is an EAGLE-1/2 draft head (e.g. Mistral-Medium-3.5-128B-EAGLE); see [../../docs/speculative.md](../../docs/speculative.md).<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
 | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
 | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
 | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
@@ -1275,6 +1280,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 `filename`: Name of the file to save the slot's prompt cache. The file will be saved in the directory specified by the `--slot-save-path` server parameter.
 
+Slots holding image or audio tokens are saved as well. Only the media metadata is stored, not the pixels or samples: that is enough to match the restored prompt against a later request and to map tokens to positions, and the encoder output is already baked into the saved KV cache. Such a file is tied to the projector that produced it, so a restore is refused when the `--mmproj` file or the `--image-min-tokens` / `--image-max-tokens` limits have changed since the save.
+
 **Response format**
 
 ```json
@@ -1289,11 +1296,19 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 }
 ```
 
+`n_written` is the size of the file on disk: the sequence state, followed by the optional blocks for the context checkpoints (`SCKP`), the draft state (`SDFT`) and the media encoder identity (`SMTD`, only when the slot holds media).
+
+The response is sent once the file has been written and fsynced, so a subsequent restore - including one from another process sharing the same `--slot-save-path` - is guaranteed to see the complete file. The file is written to a temporary name and renamed over the target, so a reader never sees a partial file. Only the KV transfer itself runs on the inference thread; the file I/O happens on a worker, so saving or restoring one slot does not stall the others.
+
 ### POST `/slots/{id_slot}?action=restore`: Restore the prompt cache of the specified slot from a file.
 
 *Options:*
 
 `filename`: Name of the file to restore the slot's prompt cache from. The file should be located in the directory specified by the `--slot-save-path` server parameter.
+
+A state file is portable across `--ctx-size` and across `--parallel`: a slot saved by one server can be restored by another running the same model with a different number of slots or a different context size, as long as the state fits in the destination slot's per-sequence context (`n_ctx / --parallel`). This is what lets a conversation be promoted from a small high-concurrency server entry to a larger one without reprocessing the prompt.
+
+The state does **not** record which weights produced it. Two servers running different GGUFs of the same architecture - a different quantisation, or a finetune - accept each other's files and would restore a KV cache computed from different weights. When several servers share a `--slot-save-path`, make the filename identify the model.
 
 **Response format**
 
@@ -1308,6 +1323,16 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
     }
 }
 ```
+
+**Errors**
+
+A failed restore returns HTTP 400 with a distinct `error.type`, so a caller that caches state files can tell a permanently unusable file from one that is merely wrong for this server:
+
+| `error.type` | meaning | keep the file? |
+|---|---|---|
+| `slot_state_too_large_error` | valid state, larger than this slot's per-sequence context | yes - it will still restore into a larger slot |
+| `slot_state_incompatible_error` | different KV cache type, layer count or embedding size | yes - it is still valid for the server that wrote it |
+| `slot_state_corrupt_error` | unreadable, truncated, or missing | no |
 
 ### POST `/slots/{id_slot}?action=erase`: Erase the prompt cache of the specified slot.
 

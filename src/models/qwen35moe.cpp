@@ -692,6 +692,10 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
     cur = build_lora_mm(head_w, cur);
+    // a single-token draft only needs its argmax, the backend may rank the vocabulary coarsely and compute the best rows exactly
+    if (n_tokens == 1 && cur->op == GGML_OP_MUL_MAT && cur->src[0] == head_w && cur->src[2] == nullptr && cur->src[3] == nullptr) {
+        ggml_mul_mat_set_hint(cur, GGML_HINT_ARGMAX_ONLY);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -178,6 +179,9 @@ llama_context::llama_context(
 
     const auto & hparams = model.hparams;
 
+    // a tensor split runs each attention op across devices; the HIP FA chooser picks its tiles for that
+    ggml_set_fa_tensor_parallel(model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.n_devices() > 1);
+
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
@@ -208,6 +212,8 @@ llama_context::llama_context(
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
+    cparams.n_cpu_kv_layers         = params.n_cpu_kv_layers;
+    cparams.n_cpu_kv_cells          = params.n_cpu_kv_cells;
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -244,7 +250,7 @@ llama_context::llama_context(
         cparams.ctx_other = params.ctx_other;
     }
 
-    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
+    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_EAGLE || model.arch == LLM_ARCH_DFLASH) {
         if (model.tok_embd == nullptr || model.output == nullptr) {
             if (params.ctx_other == nullptr) {
                 throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
@@ -304,6 +310,25 @@ llama_context::llama_context(
         }
         cparams.flash_attn = flash_attn_other;
         cparams.auto_fa    = false;
+    }
+
+    // derived kq mask (ggml_flash_attn_ext_add_kq_derived), from rdna-boosts block 15: prefill batches of a
+    // single-stream cache (one position band per sequence of the batch) hand flash attention per-cell
+    // positions instead of an n_kv x n_tokens mask, which leaves the compute buffer. Only the CPU and
+    // CUDA/HIP backends implement it: another backend registered in the process turns it off.
+    // LLAMA_KQ_MASK_DERIVED=0 turns it off.
+    {
+        const char * env = getenv("LLAMA_KQ_MASK_DERIVED");
+        cparams.kq_mask_derived = env == nullptr || atoi(env) != 0;
+
+        for (size_t i = 0; cparams.kq_mask_derived && i < ggml_backend_reg_count(); ++i) {
+            ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+            const std::string name = ggml_backend_reg_name(reg);
+            if (ggml_backend_reg_dev_count(reg) > 0 && name != "CPU" && name != "CUDA" && name != "ROCm" && name != "BLAS") {
+                LLAMA_LOG_INFO("%s: derived kq mask off, backend %s does not implement it\n", __func__, name.c_str());
+                cparams.kq_mask_derived = false;
+            }
+        }
     }
 
     cparams.fused_dsv4_hc_pre  = true;
@@ -417,6 +442,7 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
+    LLAMA_LOG_INFO("%s: kq_mask_derived       = %s\n",   __func__, cparams.kq_mask_derived ? "true" : "false");
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
@@ -933,12 +959,96 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+// LLAMA_HOST_TIMING=1: where the host time of the decode loop goes, to find the host work the GPUs wait for. Per
+// decode call, verify batches and single tokens apart, averaged every 256 calls: the time since the previous decode
+// returned (sampling, draft logic, server; the part spent waiting in synchronize() shown apart), then inside the
+// call the batch preparation, the memory apply, the graph reuse check or build, the scheduler allocation, the input
+// upload, the compute submission, and the output handling.
+namespace {
+struct llama_host_timing {
+    enum { BETWEEN, SYNC, PRE, APPLY, BUILD, ALLOC, INPUTS, SUBMIT, POST, N_PH };
+    const bool enabled = getenv("LLAMA_HOST_TIMING") != nullptr;
+    int64_t t_mark   = 0;
+    int64_t t_last   = 0;
+    int64_t sync_acc = 0;
+    int64_t cur[N_PH] = {0};
+    int     cur_builds = 0;
+    bool    cur_multi  = false;
+    int64_t sum[2][N_PH] = {{0}};
+    int64_t n[2]      = {0};
+    int64_t builds[2] = {0};
+    int64_t calls     = 0;
+
+    int64_t lap() {
+        const int64_t t = ggml_time_us();
+        const int64_t d = t - t_mark;
+        t_mark = t;
+        return d;
+    }
+
+    void begin(bool multi) {
+        const int64_t t = ggml_time_us();
+        for (int64_t & c : cur) {
+            c = 0;
+        }
+        cur[BETWEEN] = t_last ? t - t_last : 0;
+        cur[SYNC]    = sync_acc;
+        sync_acc     = 0;
+        cur_builds   = 0;
+        cur_multi    = multi;
+        t_mark       = t;
+    }
+
+    void end() {
+        cur[POST] += lap();
+        t_last = t_mark;
+        const int k = cur_multi ? 1 : 0;
+        for (int i = 0; i < N_PH; ++i) {
+            sum[k][i] += cur[i];
+        }
+        n[k]++;
+        builds[k] += cur_builds;
+        if (++calls % 256 != 0) {
+            return;
+        }
+        for (int c = 0; c < 2; ++c) {
+            if (n[c] == 0) {
+                continue;
+            }
+            const double m = 1.0/n[c];
+            LLAMA_LOG_WARN("host timing, %s: %" PRId64 " calls, us per call: between %.0f (in sync %.0f), pre %.0f, "
+                "apply %.0f, build %.0f (%.2f builds), alloc %.0f, inputs %.0f, submit %.0f, post %.0f\n",
+                c ? "batches" : "single tokens", n[c], sum[c][BETWEEN]*m, sum[c][SYNC]*m, sum[c][PRE]*m,
+                sum[c][APPLY]*m, sum[c][BUILD]*m, builds[c]*m, sum[c][ALLOC]*m, sum[c][INPUTS]*m, sum[c][SUBMIT]*m,
+                sum[c][POST]*m);
+            for (int i = 0; i < N_PH; ++i) {
+                sum[c][i] = 0;
+            }
+            n[c] = 0;
+            builds[c] = 0;
+        }
+    }
+};
+
+llama_host_timing & host_timing() {
+    static llama_host_timing t;
+    return t;
+}
+} // namespace
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
     }
 
-    ggml_backend_sched_synchronize(sched.get());
+    {
+        llama_host_timing & ht = host_timing();
+        const int64_t t0 = ht.enabled ? ggml_time_us() : 0;
+        ggml_backend_sched_synchronize(sched.get());
+        if (ht.enabled) {
+            ht.sync_acc += ggml_time_us() - t0;
+        }
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1820,12 +1930,19 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    llama_host_timing & ht = host_timing();
+    if (ht.enabled) {
+        ht.cur[llama_host_timing::PRE] += ht.lap();
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
 
+    if (ht.enabled) {
+        ht.cur[llama_host_timing::APPLY] += ht.lap();
+    }
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -1856,13 +1973,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (ht.enabled) {
+            ht.cur[llama_host_timing::BUILD] += ht.lap();
+            ht.cur_builds++;
+        }
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        if (ht.enabled) {
+            ht.cur[llama_host_timing::ALLOC] += ht.lap();
+        }
 
         gf_res_prev_active = res;
+    }
+    if (ht.enabled) {
+        ht.cur[llama_host_timing::BUILD] += ht.lap(); // the reuse check, when the graph is reused
     }
 
     // set the input data for the input tensors
@@ -1874,8 +2001,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+    if (ht.enabled) {
+        ht.cur[llama_host_timing::INPUTS] += ht.lap();
+    }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (ht.enabled) {
+        ht.cur[llama_host_timing::SUBMIT] += ht.lap();
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2150,6 +2283,20 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    struct host_timing_scope {
+        llama_host_timing & ht;
+        explicit host_timing_scope(llama_host_timing & ht, bool multi) : ht(ht) {
+            if (ht.enabled) {
+                ht.begin(multi);
+            }
+        }
+        ~host_timing_scope() {
+            if (ht.enabled) {
+                ht.end();
+            }
+        }
+    } host_timing_scope_(host_timing(), batch_inp.tokens.size() > 1);
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2936,6 +3083,18 @@ uint32_t llama_context::graph_max_nodes() const {
     // which the per-tensor estimates above do not cover for models with few tensors per layer
     if (cparams.moe_cache_size > 0) {
         res += 32u*model.hparams.n_layer_all;
+    }
+
+    // a positionally split KV cache (-nckvc) attends a second, host-resident range per layer: the
+    // per-stream views of that range, the concat gathering them, one more flash-attn call with its
+    // log-sum-exp output, the merge, and a second pair of ggml_set_rows to write the host bank.
+    // the estimates above carry no slack, so this has to be accounted for rather than absorbed
+    if (cparams.n_cpu_kv_cells > 0) {
+        const uint32_t n_stream = cparams.kv_unified ? 1 : cparams.n_seq_max;
+
+        // per layer: ~20 fixed (casts, scales, flash-attn, lse, the 7-op merge, reshape, 2x set_rows and
+        // their views) plus ~4 per stream (a K and a V view, and the concat consuming each)
+        res += model.hparams.n_layer_all * (28 + 6*n_stream);
     }
 
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
@@ -4006,56 +4165,101 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     return true;
 }
 
-size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
-    llama_file file(filepath, "rb");
+// [TAG_STATE_SEQ_BUFFER]
+// The single-sequence state layout, shared by the file and host-buffer entry points so the two
+// can never drift:
+//
+//   [magic u32][version u32][n_token u32][tokens][memory state]
+//
+// Reads go through llama_io_read_i, so a short read anywhere raises an exception that the
+// callers below turn into LLAMA_STATE_SEQ_STATUS_CORRUPT.
+// tokens_out == nullptr asks for the token count alone: the header is read, the tokens and the
+// memory state are not, so a caller can size its buffer before the real load. returns whether
+// the tokens were read, i.e. whether the caller should go on to the memory state.
+static bool state_seq_read_header(
+        llama_io_read_i & io,
+            llama_token * tokens_out,
+                 size_t   n_token_capacity,
+                 size_t * n_token_count_out) {
+    uint32_t magic;
+    uint32_t version;
 
-    // version checks
-    {
-        const uint32_t magic   = file.read_u32();
-        const uint32_t version = file.read_u32();
+    io.read(&magic,   sizeof(magic));
+    io.read(&version, sizeof(version));
 
-        if (magic != LLAMA_STATE_SEQ_MAGIC || version != LLAMA_STATE_SEQ_VERSION) {
-            LLAMA_LOG_ERROR("%s: unknown (magic, version) for sequence state file: %08x, %08x\n", __func__, magic, version);
-            return 0;
-        }
+    if (magic != LLAMA_STATE_SEQ_MAGIC || version != LLAMA_STATE_SEQ_VERSION) {
+        throw llama_state_seq_error(LLAMA_STATE_SEQ_STATUS_CORRUPT,
+                format("unknown (magic, version) for sequence state: %08x, %08x", magic, version));
     }
 
-    // load the prompt
-    {
-        const uint32_t n_token_count = file.read_u32();
+    uint32_t n_token_count;
+    io.read(&n_token_count, sizeof(n_token_count));
 
-        if (tokens_out == nullptr) {
-            const size_t n_token_max = (file.size() - file.tell()) / sizeof(llama_token);
-            if (n_token_count > n_token_max) {
-                LLAMA_LOG_ERROR("%s: token count in sequence state file exceeds the file size! %u > %zu\n", __func__, n_token_count, n_token_max);
-                return 0;
-            }
-
-            *n_token_count_out = n_token_count;
-            return file.tell();
-        }
-
-        if (n_token_count > n_token_capacity) {
-            LLAMA_LOG_ERROR("%s: token count in sequence state file exceeded capacity! %u > %zu\n", __func__, n_token_count, n_token_capacity);
-            return 0;
-        }
-
-        file.read_raw(tokens_out, sizeof(llama_token) * n_token_count);
+    if (tokens_out == nullptr) {
         *n_token_count_out = n_token_count;
+        return false;
     }
 
-    // restore the context state
-    {
-        const size_t state_size = file.size() - file.tell();
-        llama_io_read_file io(&file);
-        const size_t nread = state_seq_read_data(io, seq_id, 0);
-        if (!nread) {
-            LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
-            return 0;
-        }
-        GGML_ASSERT(nread <= state_size);
-        GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
+    if (n_token_count > n_token_capacity) {
+        // the state is well-formed, it simply holds more tokens than the destination can take
+        throw llama_state_seq_error(LLAMA_STATE_SEQ_STATUS_NO_SPACE,
+                format("token count in sequence state exceeded capacity: %u > %zu", n_token_count, n_token_capacity));
     }
+
+    io.read(tokens_out, sizeof(llama_token) * n_token_count);
+
+    *n_token_count_out = n_token_count;
+
+    return true;
+}
+
+static void state_seq_write_header(
+        llama_io_write_i & io,
+     const llama_token * tokens,
+                 size_t   n_token_count) {
+    const uint32_t magic   = LLAMA_STATE_SEQ_MAGIC;
+    const uint32_t version = LLAMA_STATE_SEQ_VERSION;
+    const uint32_t n_tok   = (uint32_t) n_token_count;
+
+    io.write(&magic,   sizeof(magic));
+    io.write(&version, sizeof(version));
+    io.write(&n_tok,   sizeof(n_tok));
+
+    if (n_token_count > 0) {
+        io.write(tokens, sizeof(llama_token) * n_token_count);
+    }
+}
+
+size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    // a path that cannot be opened says nothing about whether the state itself is usable, so it
+    // is reported apart from the checks on the contents [TAG_STATE_SEQ_STATUS]
+    std::unique_ptr<llama_file> file_ptr;
+    try {
+        file_ptr = std::make_unique<llama_file>(filepath, "rb");
+    } catch (const std::exception & err) {
+        throw llama_state_seq_error(LLAMA_STATE_SEQ_STATUS_IO_ERROR,
+                format("failed to open sequence state file '%s': %s", filepath, err.what()));
+    }
+
+    llama_file & file = *file_ptr;
+
+    llama_io_read_file io(&file);
+
+    if (!state_seq_read_header(io, tokens_out, n_token_capacity, n_token_count_out)) {
+        // bound the reported count by what is left of the file, so a corrupt count cannot make
+        // the caller allocate a huge buffer for the second pass
+        const size_t n_token_max = (file.size() - file.tell()) / sizeof(llama_token);
+        if (*n_token_count_out > n_token_max) {
+            throw llama_state_seq_error(LLAMA_STATE_SEQ_STATUS_CORRUPT,
+                    format("token count in sequence state file exceeds the file size: %zu > %zu", *n_token_count_out, n_token_max));
+        }
+
+        return file.tell();
+    }
+
+    state_seq_read_data(io, seq_id, 0);
+
+    GGML_ASSERT(io.n_bytes() == file.tell());
 
     return file.tell();
 }
@@ -4063,19 +4267,71 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
     llama_file file(filepath, "wb");
 
-    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
-    file.write_u32(LLAMA_STATE_SEQ_VERSION);
-
-    // save the prompt
-    file.write_u32((uint32_t) n_token_count);
-    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
-
-    // save the context state using stream saving
     llama_io_write_file io(&file);
+
+    state_seq_write_header(io, tokens, n_token_count);
+
     state_seq_write_data(io, seq_id, 0);
 
     const size_t res = file.tell();
-    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+    GGML_ASSERT(res == io.n_bytes());
+
+    return res;
+}
+
+size_t llama_context::state_seq_get_file_size(llama_seq_id seq_id, size_t n_token_count) {
+    llama_io_write_dummy io(false);
+
+    try {
+        state_seq_write_header(io, nullptr, 0);
+
+        state_seq_write_data(io, seq_id, 0);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error getting state size: %s\n", __func__, err.what());
+        return 0;
+    }
+
+    return io.n_bytes() + sizeof(llama_token) * n_token_count;
+}
+
+size_t llama_context::state_seq_save_buffer(llama_seq_id seq_id, uint8_t * dst, size_t size, const llama_token * tokens, size_t n_token_count) {
+    // llama_io_write_host defers the tensor reads to its destructor, so dst is only fully
+    // populated once io goes out of scope - i.e. by the time this returns to the caller
+    size_t res = 0;
+    {
+        llama_io_write_host io(dst, size);
+
+        state_seq_write_header(io, tokens, n_token_count);
+
+        state_seq_write_data(io, seq_id, 0);
+
+        res = io.n_bytes();
+    }
+
+    return res;
+}
+
+size_t llama_context::state_seq_load_buffer(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    // as above: ~llama_io_read_host is what actually pushes the tensor data to the device
+    size_t res = 0;
+    {
+        llama_io_read_host io(src, size);
+
+        if (!state_seq_read_header(io, tokens_out, n_token_capacity, n_token_count_out)) {
+            // as in state_seq_load_file: bound the reported count by what is left of the buffer
+            const size_t n_token_max = (size - io.n_bytes()) / sizeof(llama_token);
+            if (*n_token_count_out > n_token_max) {
+                throw llama_state_seq_error(LLAMA_STATE_SEQ_STATUS_CORRUPT,
+                        format("token count in sequence state exceeds the buffer size: %zu > %zu", *n_token_count_out, n_token_max));
+            }
+
+            return io.n_bytes();
+        }
+
+        state_seq_read_data(io, seq_id, 0);
+
+        res = io.n_bytes();
+    }
 
     return res;
 }
@@ -4478,6 +4734,8 @@ llama_context_params llama_context_default_params() {
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
         /*.offload_kqv                 =*/ true,
+        /*.n_cpu_kv_layers             =*/ 0,
+        /*.n_cpu_kv_cells              =*/ 0,
         /*.no_perf                     =*/ true,
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
@@ -5091,14 +5349,62 @@ size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, lla
 }
 
 size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    return llama_state_seq_load_file_ext(ctx, filepath, dest_seq_id, tokens_out, n_token_capacity, n_token_count_out, nullptr);
+}
+
+// [TAG_STATE_SEQ_STATUS]
+// A typed llama_state_seq_error carries its own reason; a plain exception can only have come
+// from the io layer running out of bytes, i.e. a truncated or otherwise unreadable state.
+#define LLAMA_STATE_SEQ_LOAD_CATCH(status)                                       \
+    catch (const llama_state_seq_error & err) {                                  \
+        if (status) { *(status) = err.status; }                                  \
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());                       \
+        return 0;                                                                \
+    } catch (const std::exception & err) {                                       \
+        if (status) { *(status) = LLAMA_STATE_SEQ_STATUS_CORRUPT; }              \
+        LLAMA_LOG_ERROR("%s: error loading sequence state: %s\n", __func__, err.what()); \
+        return 0;                                                                \
+    }
+
+size_t llama_state_seq_load_file_ext(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_status * status) {
     ctx->synchronize();
+
+    if (status) {
+        *status = LLAMA_STATE_SEQ_STATUS_OK;
+    }
 
     try {
         return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
+    }
+    LLAMA_STATE_SEQ_LOAD_CATCH(status)
+}
+
+size_t llama_state_seq_get_file_size(llama_context * ctx, llama_seq_id seq_id, size_t n_token_count) {
+    return ctx->state_seq_get_file_size(seq_id, n_token_count);
+}
+
+size_t llama_state_seq_save_buffer(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
+    ctx->synchronize();
+
+    try {
+        return ctx->state_seq_save_buffer(seq_id, dst, size, tokens, n_token_count);
     } catch (const std::exception & err) {
-        LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
+        LLAMA_LOG_ERROR("%s: error saving sequence state: %s\n", __func__, err.what());
         return 0;
     }
+}
+
+size_t llama_state_seq_load_buffer(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_status * status) {
+    ctx->synchronize();
+
+    if (status) {
+        *status = LLAMA_STATE_SEQ_STATUS_OK;
+    }
+
+    try {
+        return ctx->state_seq_load_buffer(dest_seq_id, src, size, tokens_out, n_token_capacity, n_token_count_out);
+    }
+    LLAMA_STATE_SEQ_LOAD_CATCH(status)
 }
 
 // compat: llama_batch -> llama_batch_ext -> encode/decode

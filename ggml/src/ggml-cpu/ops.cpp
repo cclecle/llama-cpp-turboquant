@@ -5670,7 +5670,10 @@ static void ggml_compute_forward_set_rows_impl(
 
                 const int64_t i1 = *(idx_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
-                GGML_ASSERT(i1 >= 0 && i1 < ne1);
+                if (i1 < 0 || i1 >= ne1) {
+                    GGML_ABORT("%s: row index %lld out of range [0, %lld) for dst '%s' (src1 '%s', i10=%lld)",
+                            __func__, (long long) i1, (long long) ne1, dst->name, src1->name, (long long) i10);
+                }
 
                 if constexpr (std::is_same_v<src_t, float>) {
                     from_float(
@@ -8967,6 +8970,35 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// write the log-sum-exp of the softmax denominator, if a destination was attached
+static void ggml_flash_attn_ext_write_lse(
+        ggml_tensor * dst,
+        int64_t i1, int64_t i2, int64_t i3,
+        float M, float S) {
+    ggml_tensor * lse = dst->src[8];
+    if (!lse) {
+        return;
+    }
+
+    const int64_t ne1 = dst->ne[1];
+    const int64_t ne2 = dst->ne[2];
+
+    ((float *) lse->data)[i3*ne2*ne1 + i1*ne1 + i2] = S == 0.0f ? -INFINITY : M + logf(S);
+}
+
+// derived kq mask (ggml_flash_attn_ext_add_kq_derived): the mask value of K row ic for Q row iq1
+static inline float ggml_flash_attn_ext_kq_derived(
+        const ggml_tensor * cell, const ggml_tensor * tok, int64_t ic, int64_t iq1) {
+    const int32_t * c = (const int32_t *) cell->data + 2*ic;
+    const int32_t * t = (const int32_t *) tok->data;
+    const int64_t   n = tok->ne[0];
+
+    const int32_t lo = t[iq1];
+    const int32_t hi = t[n + iq1];
+
+    return c[0] >= lo && (c[0] < hi || (c[0] == hi && (uint32_t) c[1] <= (uint32_t) t[2*n + iq1])) ? 0.0f : -INFINITY;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -8983,6 +9015,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * kv_rows = dst->src[5];
     const ggml_tensor * bias      = dst->src[6];
     const ggml_tensor * bias_idxs = dst->src[7];
+    const ggml_tensor * kq_cell = dst->src[9];
+    const ggml_tensor * kq_tok  = dst->src[10];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9098,7 +9132,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) :
+                kq_cell ? ggml_flash_attn_ext_kq_derived(kq_cell, kq_tok, ic, iq1) : 0.0f;
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
                 mv += bias_row[bins[ic]];
@@ -9196,6 +9231,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
             // permute(0, 2, 1, 3)
             memcpy((char *) dst->data + (i3*ne2*ne1 + i2 + i1*ne1)*nb1, VKQ32, nb1);
+
+            ggml_flash_attn_ext_write_lse(dst, i1, i2, i3, M, S);
         }
     }
 }
@@ -9209,6 +9246,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * v     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * kq_cell = dst->src[9];
+    const ggml_tensor * kq_tok  = dst->src[10];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9359,14 +9398,15 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, n_kv_cols - ic);
 
             // skip the tile entirely if all the masks are -inf
-            if (mask) {
+            if (mask || kq_cell) {
                 bool can_skip = true;
                 for (int tq = 0; tq < tile_rows; tq++) {
-                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                    const ggml_fp16_t * mp_row = mask ? (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
                     for (int tk = 0; tk < kv_tile; tk++) {
-                        float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                        float m = mp_row ? GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]) :
+                            ggml_flash_attn_ext_kq_derived(kq_cell, kq_tok, ic + tk, iq1 + tq);
                         if (bias_row) {
                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
                             m += bias_row[bins[ic + tk]];
@@ -9421,7 +9461,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
-            if (mask) {
+            if (mask || kq_cell) {
                 ggml_vec_add_f32(tile_rows * KV_TILE_SZ, KQ, KQ, mask32);
             }
 
@@ -9480,6 +9520,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
                 if (s > M[tq]) {
                     ms = expf(M[tq] - s);
+                    M[tq] = s;
                     ggml_vec_scale_f32(DV, VKQ32 + tq * DV, ms);
                 } else {
                     vs = expf(s - M[tq]);
@@ -9501,6 +9542,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
             // permute(0, 2, 1, 3)
             memcpy((char *) dst->data + (i3*ne2*ne1 + i2 + i1*ne1)*nb1, VKQ32 + tq * DV, nb1);
+
+            ggml_flash_attn_ext_write_lse(dst, i1, i2, i3, M[tq], S[tq]);
         }
 
         ir += tile_rows;
@@ -9576,6 +9619,8 @@ static void ggml_flash_attn_ext_reduce_partials(
         }
         // iq1=0, iq3=0 for decode
         memcpy((char *) dst->data + (0*ne2*ne1 + q_head + 0*ne1)*nb1, VKQ_final, nb1);
+
+        ggml_flash_attn_ext_write_lse(dst, 0, q_head, 0, M_final, S_final);
     }
 }
 
@@ -9632,6 +9677,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     // with kv_rows the loops run over the mask columns, the split KV path does not support it
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+
+    GGML_ASSERT(!dst->src[9] || !kv_rows);
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;

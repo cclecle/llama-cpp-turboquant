@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "moe-tiered.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -272,6 +273,7 @@ void ggml_cuda_mul_mat_q(
         * src1_load_chunk_size;
 
     if (!ids) {
+        GGML_ASSERT(!ggml_cuda_tiered_table(src0)); // tiered experts are only addressable through MUL_MAT_ID
         const int ntj = (ne1 + J_best - 1) / J_best;
 
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
@@ -385,6 +387,14 @@ void ggml_cuda_mul_mat_q(
                                          ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
     const int64_t s13 = ne12*s12;
 
+    // tiered experts (moe-tiered.cuh): the expert cache step, then the per-expert base addresses (the cold experts staged in VRAM for a prefill ubatch)
+    ggml_cuda_tiered_cache_step(src0, ids, stream);
+    fusion_device.x_table = ggml_cuda_tiered_table_prefill(src0, ne12, stream);
+    if (gate) {
+        fusion_device.gate_table = ggml_cuda_tiered_table_prefill(gate, ne12, stream);
+        GGML_ASSERT((fusion_device.x_table == nullptr) == (fusion_device.gate_table == nullptr));
+    }
+
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
@@ -395,6 +405,7 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+    ggml_cuda_tiered_prefill_launched(src0, ne12, stream);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

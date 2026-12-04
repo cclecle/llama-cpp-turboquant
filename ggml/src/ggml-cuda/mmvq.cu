@@ -1,9 +1,14 @@
 #include "mmvq.cuh"
+#include "mmvk.cuh"
+#include "moe-tiered.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <mutex>
+#include <set>
+#include <string>
 #include <type_traits>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -757,6 +762,12 @@ static __global__ void mul_mat_vec_q(
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
+    // tiered experts (moe-tiered.cuh): the base address of the expert comes from the table
+    const bool x_tab = !shared_expert && ncols_dst == 1 && ids && fusion.x_table;
+    if (x_tab) {
+        vx = fusion.x_table[channel_x];
+    }
+
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
 
@@ -777,7 +788,7 @@ static __global__ void mul_mat_vec_q(
         use_gate      = fusion.gate      != nullptr;
         use_bias      = fusion.x_bias    != nullptr;
         use_gate_bias = fusion.gate_bias != nullptr && use_gate;
-        vgate         = shared_expert ? fusion.shared_gate : fusion.gate;
+        vgate         = shared_expert ? fusion.shared_gate : x_tab && fusion.gate_table ? fusion.gate_table[channel_x] : fusion.gate;
         x_bias        = (const float *) fusion.x_bias;
         gate_bias     = (const float *) fusion.gate_bias;
         active_glu    = fusion.glu_op;
@@ -831,7 +842,7 @@ static __global__ void mul_mat_vec_q(
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
-    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+    const int kbx_offset = sample_x*stride_sample_x + (x_tab ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -1037,8 +1048,19 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
+    // tiered experts (moe-tiered.cuh): the base address of the expert comes from the table
+    const bool x_tab = !shared_expert && fusion.x_table;
+    if (x_tab) {
+        vx = fusion.x_table[channel_x];
+        if constexpr (has_fusion) {
+            if (use_gate && fusion.gate_table) {
+                vgate = fusion.gate_table[channel_x];
+            }
+        }
+    }
+
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
-    const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
+    const int kbx_offset  = (x_tab ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
 
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
@@ -1555,6 +1577,23 @@ void ggml_cuda_mul_mat_vec_q(
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
+    // GGML_CUDA_MMV_NAMES=1: log each distinct mat-vec once (weight name, type, shape, columns)
+    static const bool log_names = [] {
+        const char * env = getenv("GGML_CUDA_MMV_NAMES");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (log_names) {
+        static std::mutex mtx;
+        static std::set<std::string> seen;
+        const std::string key = std::string(src0->name) + "|" + ggml_type_name(src0->type) + "|" + std::to_string(ne00) + "x" +
+            std::to_string(ne01) + "x" + std::to_string(ne02) + "|cols " + std::to_string(ne11) + "|ch " + std::to_string(ne12) +
+            (ids ? "|ids" : "") + (fusion ? "|fused" : "");
+        std::lock_guard<std::mutex> lock(mtx);
+        if (seen.insert(key).second) {
+            GGML_LOG_WARN("mmv: %s\n", key.c_str());
+        }
+    }
+
     cudaStream_t stream = ctx.stream();
 
     const size_t ts_src0 = ggml_type_size(src0->type);
@@ -1630,6 +1669,18 @@ void ggml_cuda_mul_mat_vec_q(
         fusion_local.glu_limit = fusion->glu_limit;
     }
 
+    // tiered experts (moe-tiered.cuh): per-expert base addresses, up and gate share one placement
+    fusion_local.x_table = ggml_cuda_tiered_table(src0);
+    GGML_ASSERT(ids || !fusion_local.x_table);
+    if (fusion && fusion->gate) {
+        fusion_local.gate_table = ggml_cuda_tiered_table(fusion->gate);
+        GGML_ASSERT((fusion_local.x_table == nullptr) == (fusion_local.gate_table == nullptr));
+    }
+    if (fusion_local.x_table) {
+        // the expert cache refills its slots from these routes before the first expert matmul of the layer reads the table
+        ggml_cuda_tiered_cache_step(src0, ids, stream);
+    }
+
     // If src0 is a temporary compute buffer, clear any potential padding.
     if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         const size_t size_data  = ggml_nbytes(src0);
@@ -1639,6 +1690,13 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(!src0->view_src);
             CUDA_CHECK(cudaMemsetAsync((char *) src0->data + size_data, 0, size_alloc - size_data, stream));
         }
+    }
+
+    // K-quants at one dst column on RDNA4: the float kernel reads src1 directly, no q8_1 copy
+    if (src1->type == GGML_TYPE_F32 && !fusion_local.shared_up && !fusion_local.x_scale && !fusion_local.gate_scale &&
+            ggml_cuda_should_use_mmvk(src0->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, ids ? ne2 : ne1)) {
+        ggml_cuda_mul_mat_vec_k(ctx, src0, src1, ids, dst, fusion_local);
+        return;
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);

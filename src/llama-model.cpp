@@ -387,6 +387,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_mistral3(params);
         case LLM_ARCH_EAGLE3:
             return new llama_model_eagle3(params);
+        case LLM_ARCH_EAGLE:
+            return new llama_model_eagle(params);
         case LLM_ARCH_DFLASH:
             return new llama_model_dflash(params);
         case LLM_ARCH_MIMO2:
@@ -443,6 +445,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
+
+    // a cache of a layer this model does not have (e.g. a gemma4 assistant reads the target's KV): not ours to decide
+    if (tensor_name.rfind("cache_", 0) == 0) {
+        const size_t pos = tensor_name.find("_l", 6);
+        if (pos != std::string::npos && pos + 2 < tensor_name.size() && isdigit((unsigned char) tensor_name[pos + 2]) &&
+                std::stoul(tensor_name.substr(pos + 2)) >= hparams.n_layer_all) {
+            return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+        }
+    }
+
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
@@ -461,6 +473,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
     }
 
+    // same condition the deepseek2 graph uses to take the absorbed MLA path: the OCR variant shares
+    // the loader but builds plain MHA attention
+    const bool is_mla = hparams.is_mla() && ud->model->arch != LLM_ARCH_DEEPSEEK2OCR && !is_glm5_next;
+
+    // An EAGLE draft of an MLA target runs *decompressed* MHA out of attn_q_a/q_b/kv_a_mqa/kv_b.
+    // Those match no split pattern and stay mirrored, and is_mla() is false here because EAGLE never
+    // reads the *_MLA keys, so the rules above do not apply either. Keep the rest of the attention
+    // mirrored to match them - splitting attn_output or the KV cache alone makes set_rows write a
+    // mirrored K into a split cache. An EAGLE draft is two layers, so the duplicated work is noise.
+    const bool is_mla_eagle = ud->model->arch == LLM_ARCH_EAGLE && hparams.n_lora_kv > 0;
+
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
     static const std::regex pattern_v_exps_weight   ("blk\\.\\d*\\.attn_v_exps.weight"); // K2 Horizon MoVA
@@ -470,8 +493,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_kv_bias         ("blk\\.\\d*\\.attn_(k|v)\\.bias");
     static const std::regex pattern_qkv_bias        ("blk\\.\\d*\\.attn_qkv.bias");
     static const std::regex pattern_qk_norm         ("blk\\.\\d*\\.attn_(q|k)_norm\\.weight");
-    static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*");
-    static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*");
+    static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*(_dev|_host)?");
+    static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*(_dev|_host)?");
     static const std::regex pattern_dsv4_state      ("dsv4_(csa|hca|lid)_state_(kv|score)_l\\d*");
     static const std::regex pattern_attn_sinks      ("blk\\.\\d*\\.attn_sinks.weight");
     static const std::regex pattern_attn_gate_bias  ("blk\\.\\d*\\.attn_gate\\.bias");
@@ -482,6 +505,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_q_b_weight ("blk\\.\\d*\\.attn_q_b\\.weight");
     static const std::regex pattern_attn_kv_b_weight("blk\\.\\d*\\.attn_(k|v)_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
+
+    static const std::regex pattern_attn_q_b        ("blk\\.\\d*\\.attn_q_b\\.weight");
+    static const std::regex pattern_attn_k_b        ("blk\\.\\d*\\.attn_k_b\\.weight");
+    static const std::regex pattern_attn_v_b        ("blk\\.\\d*\\.attn_v_b\\.weight");
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
@@ -628,6 +655,29 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // the PLE table is model-level and its conv is mirrored, so every device runs the whole conv and needs the whole history
         if (std::regex_match(tensor_name, pattern_ple_r_cache)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+
+        // MLA (absorbed) attention. After the absorption this is MQA: the compressed KV latent has a
+        // single head that every query head reads, so the latent - and everything that produces it,
+        // attn_q_a / attn_kv_a_mqa and their norms - stays mirrored and only the per-head tensors split.
+        if (is_mla) {
+            if (std::regex_match(tensor_name, pattern_attn_q_b) || std::regex_match(tensor_name, pattern_q_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_attn_k_b) || std::regex_match(tensor_name, pattern_attn_v_b)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_kv_cache)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+        }
+
+        if (is_mla_eagle) {
+            if (std::regex_match(tensor_name, pattern_q_weight) ||
+                    std::regex_match(tensor_name, pattern_attn_out_weight) ||
+                    std::regex_match(tensor_name, pattern_kv_cache)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
         }
 
         // standard attention
@@ -933,6 +983,30 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_spgb_cache)) {
                 return std::vector<int64_t>(segments.size(), granularity_qkv / head_dim);
             }
+        } else if (is_mla) {
+            // MLA attention. attn_q_b, attn_k_b, attn_v_b and attn_output must all be cut at the same
+            // head boundaries, so derive one head granularity and scale it per tensor. Taking the lcm
+            // per tensor instead would desync attn_q_b from attn_output for quants whose block size
+            // is larger than the head dim.
+            const int64_t n_embd_head_k = hparams.n_embd_head_k_mla();
+            const int64_t n_embd_head_v = hparams.n_embd_head_v_mla();
+
+            // 16 is the smallest GQA ratio for which a DKQ=320 FlashAttention kernel is instantiated,
+            // and the GQA ratio a kernel sees here is the per-device head count
+            const int64_t g_head = std::lcm(std::lcm(blck_size, n_embd_head_v) / n_embd_head_v, int64_t(16));
+
+            if (std::regex_match(tensor_name, pattern_attn_q_b) || std::regex_match(tensor_name, pattern_q_weight)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {g_head * n_embd_head_k};
+            }
+            if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {g_head * n_embd_head_v};
+            }
+            if (std::regex_match(tensor_name, pattern_attn_k_b) || std::regex_match(tensor_name, pattern_attn_v_b)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {g_head};
+            }
         } else {
             // regular attention
             const uint32_t n_gqa    = hparams.n_gqa(il);
@@ -1035,8 +1109,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-            const int64_t blck_size_perf = std::lcm(blck_size, 128);
+            int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
+
+            // but not at the cost of balance: with an even split, halve the unit while the width does not divide
+            // evenly. 640 (the Qwen3.8-Flash-Next experts) in units of 128 splits 384/256, so one device does 1.5x
+            // the other's work in every layer and the other waits for it in each AllReduce; 64 splits it 320/320
+            const float * tensor_split = ud->model->tensor_split();
+            bool split_even = true;
+            for (size_t j = 1; tensor_split != nullptr && j < ud->n_devices; j++) {
+                split_even &= tensor_split[j] == tensor_split[0];
+            }
+            if (split_even) {
+                while (blck_size_perf > blck_size && (blck_size_perf/2) % blck_size == 0 &&
+                        segments[0].first % (blck_size_perf*(int64_t) ud->n_devices) != 0) {
+                    blck_size_perf /= 2;
+                }
+            }
             return {blck_size_perf};
         }
 
@@ -1812,6 +1901,19 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
+// Reach the MoE hybrid registry that lives in ggml-base without adding the private include path.
+// Layout must match ggml/src/ggml-moe-hybrid.h.
+extern "C" {
+struct llama_moe_hybrid_api_view {
+    void * supports;
+    void * dispatch;
+    void * launch;
+    void * join;
+    void (*note_origin)(const struct ggml_tensor * src0);
+};
+const struct llama_moe_hybrid_api_view * ggml_moe_hybrid_get(void);
+}
+
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
@@ -1995,6 +2097,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // populate tensors_by_name
+
     for (auto & [_, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
@@ -2003,7 +2106,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // No whole-file prefetch (MAP_POPULATE + WILLNEED) by default: most tensors are copied out of the mapping into
+    // device or pinned buffers, which read their pages once, on demand, with kernel readahead. Populating first read
+    // the file twice when it does not fit next to those buffers (Qwen3.5-122B tiered: 87 GB file, 41 GB pinned cold
+    // experts, 120 GB RAM: 200-600 s loads). LLAMA_MMAP_PREFETCH=1 restores the prefetch.
+    static const bool mmap_prefetch = [] {
+        const char * env = getenv("LLAMA_MMAP_PREFETCH");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    ml.init_mappings(mmap_prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -3018,8 +3129,33 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
+// -nckvc splits an attention KV cache by cell position. Not every memory type can carry it, and
+// a cache that quietly ignores it allocates the full context on the device instead, which shows
+// up as an unrelated-looking OOM. Refuse instead.
+static void kv_cells_unsupported(const llama_cparams & cparams, const char * arch_name, const char * mem_name) {
+    if (cparams.n_cpu_kv_cells == 0) {
+        return;
+    }
+
+    throw std::runtime_error(
+            format("n_cpu_kv_cells (-nckvc) is not supported for %s, whose memory type is %s", arch_name, mem_name));
+}
+
+// -nckvl predates the positional split and is ignored the same way, but warn rather than refuse:
+// something may already rely on it being a no-op here
+static void kv_layers_ignored(const llama_cparams & cparams, const char * arch_name, const char * mem_name) {
+    if (cparams.n_cpu_kv_layers == 0) {
+        return;
+    }
+
+    LLAMA_LOG_WARN("%s: n_cpu_kv_layers (-nckvl) is ignored for %s, whose memory type is %s\n",
+            __func__, arch_name, mem_name);
+}
+
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
+
+    const char * arch_name = llm_arch_name(arch);
 
     // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
     if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {
@@ -3052,6 +3188,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_KOKORO:
         case LLM_ARCH_TINY_VOCA:
             {
+                kv_cells_unsupported(cparams, arch_name, "none");
+
                 res = nullptr;
             } break;
         case LLM_ARCH_MINIMAX_M3:
@@ -3059,6 +3197,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 // only sparse (MSA) layers carry an indexer key cache
                 llama_kv_cache::layer_filter_cb filter_idx =
                     [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
+
+                // the MSA layers read the mask and the K/V of the whole cache, so they never see the two banks of a positional split
+                kv_cells_unsupported(cparams, arch_name, "llama_kv_cache_msa");
+                kv_layers_ignored(cparams, arch_name, "llama_kv_cache_msa");
 
                 res = new llama_kv_cache_msa(
                         *this,
@@ -3112,6 +3254,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
                     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && (arch != LLM_ARCH_GLM_DSA || hparams.is_indexer_full(il)); };
 
+                    kv_cells_unsupported(cparams, arch_name, "llama_kv_cache_dsa");
+
                     res = new llama_kv_cache_dsa(
                             *this,
                             params.no_alloc,
@@ -3138,6 +3282,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 llama_kv_cache::layer_reuse_cb reuse = [&](int32_t il) -> int32_t {
                     return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
                 };
+
+                kv_cells_unsupported(cparams, arch_name, "llama_kv_cache_dsa");
 
                 res = new llama_kv_cache_dsa(
                         *this,
@@ -3179,6 +3325,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     filter_recr = [&](uint32_t)    { return false; };
                 }
 
+                kv_cells_unsupported(cparams, arch_name, "llama_memory_hybrid_idx");
+
                 res = new llama_memory_hybrid_idx(
                     /* model             */ *this,
                     /* no_alloc          */ params.no_alloc,
@@ -3203,6 +3351,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_MOSHI:
             {
                 // every layer attends to the same sliding window: one cache that masks it, the cells past the window are reused
+                kv_cells_unsupported(cparams, arch_name, "llama_kv_cache with a sliding window");
+
                 res = new llama_kv_cache(
                         *this,
                         params.no_alloc,
@@ -3223,6 +3373,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             } break;
         case LLM_ARCH_HY_V4:
             {
+                kv_cells_unsupported(cparams, arch_name, "llama_kv_cache_dsa");
+
                 if (hparams.indexer_top_k == 0) {
                     // full-attention checkpoint: no indexer, so no indexer key cache
                     res = new llama_kv_cache(
@@ -3298,6 +3450,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
                     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
 
+                    kv_cells_unsupported(cparams, arch_name, "llama_kv_cache_dsa_iswa");
+
                     res = new llama_kv_cache_dsa_iswa(
                             *this,
                             params.no_alloc,
@@ -3342,6 +3496,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             nullptr);
                 } else {
+                    kv_cells_unsupported(cparams, arch_name, "llama_kv_cache_dsv4");
+
                     res = new llama_kv_cache_dsv4(
                             *this,
                             params.no_alloc,
@@ -3468,6 +3624,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
 
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                        // the relative attention bias is gathered per cell of the whole cache
+                        if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+                            kv_cells_unsupported(cparams, arch_name, "llama_memory_hybrid_iswa with a relative attention bias");
+                        }
+
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
                             /* model             */ *this,
@@ -3486,8 +3647,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* n_cpu_kv_cells    */ cparams.n_cpu_kv_cells);
                     } else if (needs_mem_idx) {
+                        // QSA reads the whole cache through the single-tensor get_k/get_v and calls
+                        // build_attn_mha itself, so it never sees the two banks of a positional split
+                        kv_cells_unsupported(cparams, arch_name, "llama_memory_hybrid_idx");
+
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3528,8 +3694,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* n_cpu_kv_cells    */ cparams.n_cpu_kv_cells);
                     }
+
+                    kv_layers_ignored(cparams, arch_name, "llama_memory_hybrid");
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
                     llama_memory_i::layer_reuse_cb reuse = nullptr;
@@ -3586,7 +3755,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     mem_other,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    cparams.n_cpu_kv_cells);
                         } else {
                             res = new llama_kv_cache_iswa(
                                     *this,
@@ -3603,7 +3773,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     nullptr,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    cparams.n_cpu_kv_cells);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
@@ -3624,7 +3795,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 nullptr,
                                 filter,
                                 nullptr,
-                                nullptr);
+                                nullptr,
+                                "",
+                                false,
+                                cparams.n_cpu_kv_layers,
+                                cparams.n_cpu_kv_cells);
                     }
                 }
             }
@@ -3853,6 +4028,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_ERNIE4_5_MOE:
         case LLM_ARCH_MISTRAL3:
         case LLM_ARCH_EAGLE3:
+        case LLM_ARCH_EAGLE:
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_MISTRAL_LARGE4:
         case LLM_ARCH_LLAMA_EMBED:
@@ -4156,6 +4332,7 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
 }
+
 
 int32_t llama_model_n_devices(const struct llama_model * model) {
     return (int32_t)model->devices.size();

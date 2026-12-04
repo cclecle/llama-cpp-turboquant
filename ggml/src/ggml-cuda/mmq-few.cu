@@ -2,6 +2,7 @@
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
+#include "moe-tiered.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
@@ -1542,6 +1543,10 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
+    // tiered experts (moe-tiered.cuh) are read through a table of expert addresses, which only MMVQ and MMQ take
+    if (ggml_cuda_tiered_table(src0)) {
+        return false;
+    }
     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
     // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row

@@ -123,6 +123,10 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // slot n_layer gives the post-final-norm hidden state of every token (an EAGLE-1 draft reads it)
+    // the last layer then stays at full width, the output rows are taken after the final norm
+    const bool need_h_full = cparams.embeddings_layer_inp[n_layer];
+
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
@@ -159,7 +163,7 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && !need_h_full) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -215,6 +219,15 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
     cur = build_norm(cur,
             model.output_norm, NULL,
             LLM_NORM_RMS, -1);
+
+    if (need_h_full) {
+        // full-width post-final-norm hidden state, then subset for the lm_head
+        res->t_layer_inp[n_layer] = cur;
+
+        if (inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;

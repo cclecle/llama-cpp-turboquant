@@ -11,3 +11,5 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+// the same for a graph that belongs to no backend instance (the meta backend's graph)
+void ggml_cuda_fusion_add_alloc_deps(int device, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
