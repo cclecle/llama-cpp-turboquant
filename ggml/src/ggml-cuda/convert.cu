@@ -289,9 +289,10 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
         const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
     const int64_t nparts     = (ne00 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     const int64_t nparts_all = (ne00*ne01 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
-    // convert all of the data if that needs fewer blocks (not elements), so this never launches more blocks than the full conversion
+    // convert all of the data if that needs fewer blocks, or for rows shorter than a block if that converts fewer elements
     // the kernel reads int so a row has to start at a multiple of sizeof(int)
-    if ((n_rows + 1)*nparts >= nparts_all || nparts > 65535 || (ne00/QK8_0*sizeof(block_q8_0)) % sizeof(int) != 0) {
+    const bool rows_cost_more = ne00 >= CUDA_Q8_0_NE_ALIGN ? (n_rows + 1)*nparts >= nparts_all : (n_rows + 1)*ne00 >= ne00*ne01/2;
+    if (rows_cost_more || nparts > 65535 || (ne00/QK8_0*sizeof(block_q8_0)) % sizeof(int) != 0) {
         dequantize_block_q8_0_f16_cuda(vx, y, ne00*ne01, stream);
         return;
     }
