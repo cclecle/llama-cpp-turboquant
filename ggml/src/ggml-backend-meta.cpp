@@ -1590,8 +1590,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                         if (split_state.ne[j] != 0 || tensor->src[i]->ne[src_ss[i].axis] != 0) {
                             const int64_t div = tensor->src[i]->ne[src_ss[i].axis] * split_state.nr[0];
                             if (split_state.ne[j] % div != 0) {
-                                GGML_LOG_ERROR("[META] split ratio: node=%s op=%s ne=[%lld,%lld,%lld,%lld] axis=%s | src%d=%s op=%s ne=[%lld,%lld,%lld,%lld] axis=%s ne_dev=%lld
-",
+                                GGML_LOG_ERROR("[META] split ratio: node=%s op=%s ne=[%lld,%lld,%lld,%lld] axis=%s | src%d=%s op=%s ne=[%lld,%lld,%lld,%lld] axis=%s ne_dev=%lld\n",
                                         tensor->name, ggml_op_name(tensor->op),
                                         (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3],
                                         ggml_backend_meta_split_axis_name(split_state.axis), (int) i, tensor->src[i]->name, ggml_op_name(tensor->src[i]->op),
