@@ -234,3 +234,74 @@ Closing numbers (build with items 1-4, 6, 7 and the stream fix; this supersedes 
 - Pooled client-like A/B (`P1_BUILD_B=v31dev bash p1-pooled.sh v30 fn-xl-final.args r1204e X=0 X=0`, 6 requests per arm): v30 80.18 t/s, 37.7 ms/step, 3.03 tok/step, prefill 1,369 t/s, peak 31,444-31,458 MiB; v31dev 95.61 t/s, 31.8 ms/step, 3.04 tok/step, prefill 1,780 t/s, peak 30,639-30,645 MiB. v30's prefill in this run carries its slow-after-v31dev effect (1,747 in the runs of section 3); v31dev is above both figures.
 - Still not done: a determinism soak on the very last build (4-load soaks ran before item 7 and the stream fix; since then 3 Flash-Next loads and 1 TurboFable load gave the same texts), staged uploads and the band on single-GPU rungs, a long VRAM watch of the band (TurboFable +34 MiB between request 1 and 2).
 - `p1-pooled.sh` needs `openai_bench.py` in the bench dir: it is `scripts/fleet/openai_bench.py` of the tree, copied there by hand after the restore.
+
+## 9. The two v30 attention items still missing: sparse QSA prefill attention, native q8_0 K/V (2026-12-04, night)
+
+Start (build of section 8): Flash-Next no-spec md5 029b27d6, 22.09 ms/step, prefill 2,033 t/s, VRAM 27,968 MiB; MTP md5 9594e813 / ce9152d4, 30.53 / 39.09 ms/step, prefill 1,596 / 1,796, VRAM 30,646-30,650.
+
+New tools (`validation/v31-scripts`, copied to `/mnt/cache/bench`):
+
+- `f9-fill.sh <tag> <build> [env ...]` + `f9_fill.py` : prefill speed against cache fill. One conversation on one load of Flash-Next :XL no-spec (ctx 262144); each turn adds a user message on top of the cached turns; the measured turns add about 8k tokens at fills of 0, 8k, 32k, 100k, 200k tokens (`F9_FILLS`, `F9_CHUNK`). `F9_TRACE=1` runs it under rocprofv3.
+- `k13_fill.py <prof dir> <f9 log>` : attention kernel time per turn of such a trace and per ubatch of 2,048 tokens (first GPU, the 12 QSA layers summed). The turns are cut with the CLOCK_MONOTONIC stamps the client prints (the clock of the trace).
+- `s9-fatest.sh <tag>` : `test-backend-ops -o FLASH_ATTN_EXT` on each GPU. `s9-final.sh` : the closing runs of this section.
+
+### Item 1: sparse QSA attention for batches of more than 8 queries (kept)
+
+- What v30 had: the lists of 8 queries at `flash_attn_ext_f16<256, 256, 8, 8>` with `use_sparse` (530343d58). It is upstream's own wide sparse variant of the mma kernel, v30 only opened it for WMMA. The port had it compiled but upstream selects it for NVIDIA and MFMA only, so batches of more than 8 queries ran the dense `(16, 4)` kernel over the whole cache.
+- Change (`fattn.cu` only, no kernel code): `ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse` has an RDNA4 rule, and `ggml_cuda_flash_attn_ext_mma_f16_get_ncols2` returns 8 when it holds. Rule: head 256, more than 8 queries, more than 4 Q heads per K/V head, a packed mask without head dimension, `n_kv_max > 0`, no bias / K/V rows / LSE / softcap, at least 4,096 K/V rows and K/V rows >= 2.5 x `n_kv_max`. `GGML_CUDA_FA_SPARSE=0` = dense; `GGML_CUDA_FA_SPARSE_MIN_RATIO` = the 2.5 in percent (default 250). The mask compaction (section 8 item 1) and the q8_0 -> f16 conversion are the existing ones.
+- Cases: prefill ubatches, verify batches of 9 queries and more (n-gram drafts), unified multi-slot prefill (one stream, the lists of a group of 8 queries may span two slots) and several streams (`K->ne[3] > 1`, test case `nr23 = {12, 2}`, 67 queries). Still dense: batches of more than 8 queries below the break-even fill (under about 10.2k cells on Flash-Next); 5 to 8 queries when the sparse tile rule does not hold (cache under 4,096 rows or `n_kv_max` above a quarter of it); models with 4 or fewer Q heads per K/V head per device. Batches of up to 8 queries keep the sparse tile kernel.
+- Break-even (`F9_TRACE=1 bash f9-fill.sh sparse v31dev GGML_CUDA_FA_SPARSE_MIN_RATIO=0` against `... dense v31dev GGML_CUDA_FA_SPARSE=0`): Flash-Next has `n_kv_max` = 4,099 (2,051 window + 2,048 selected). The ubatch at 7-8k cells costs 42 ms sparse against 36 ms dense (the lists of 8 queries hold nearly the whole cache there); the ubatches at 10-17k cells 42 ms against 60 ms. Dense grows by about 5 ms per 1,000 cells, so the lines cross near 9.3k cells = 2.3 x `n_kv_max`; the default is 2.5. A verify batch of 9 queries has the same ratio of sparse to dense tiles as a full ubatch (4 to 3), so one threshold serves both.
+
+Attention kernel time per ubatch of 2,048 tokens (ms, first GPU, 12 QSA layers; kernel + mask compaction + q8_0 -> f16 conversion; traces `prof-f9-sparse`, `prof-f9-dense`, `prof-f9-t-v30`):
+
+| cache fill | v31dev dense (before) | v31dev sparse | v30 |
+|---|---:|---:|---:|
+| 0 -> 7k | 23.8 | 30.3 (ratio 0: sparse from 4,096 cells; the default keeps this dense) | 28.0 |
+| 8k -> 17k | 72.9 | 51.0 | 46.1 |
+| 34k -> 41k | 256.9 | 77.7 | 69.3 |
+| 101k -> 109k | 652.2 | 120.0 | 103.4 |
+| 200k -> 209k | 1,294.3 | 145.5 | 125.1 |
+
+At 200k the 145.5 ms are: kernel 97 (v30 92), mask compaction 37 (it scans 8 mask rows of the whole cache per list; v30's compaction: 22), conversion 7 (v30 8), the decode kernels of the 16 generated tokens 4. The compaction of section 8 item 1 was tuned for one query per list; at 8 queries per list and 200k cells it is slower than v30's (2.5 against 1.3 ms per call). Left: 15 ms of a 1,500 ms ubatch.
+
+Prefill speed of the added chunk (t/s, untraced: `F9_FILLS="0 8192 32768 100000 200000" bash f9-fill.sh u-v31 v31dev`, `... u-dense v31dev GGML_CUDA_FA_SPARSE=0`, `... u-v30 v30`):
+
+| cache fill | new tokens | v31dev before (dense) | v31dev now (default) | v30 |
+|---|---:|---:|---:|---:|
+| 0 | 7,161 | 1,709 | 1,696 (same path) | 1,617 |
+| 8k | 8,708 | 1,808 | 1,834 | 1,686 |
+| 34k | 7,089 | 1,489 | 1,717 | 1,529 |
+| 41k -> 101k (fill turn) | 60,337 | 1,306 | 1,746 | 1,470 |
+| 101k | 7,993 | 1,130 | 1,604 | 1,283 |
+| 109k -> 200k (fill turn) | 91,165 | 970 | 1,571 | 1,196 |
+| 200k | 8,437 | 774 | 1,369 | 1,013 |
+
+VRAM during the run: 27,974 MiB per card against 27,972 dense (v30 28,570-28,595). The 200k fill was run in full.
+
+Results on the final build (default ratio 250; chain `s9-final.sh`):
+
+| run | before | after |
+|---|---|---|
+| Flash-Next :XL no-spec (`g1-s9b.log`) | md5 029b27d6, 22.09 ms/step, prefill 1,735 / 2,033 t/s, VRAM 27,968 | md5 ba8f0b4e, 22.35 / 22.10 ms/step, prefill 1,877 / 2,142 t/s (+5.4%), VRAM 27,968-27,970 |
+| Flash-Next :XL MTP | md5 9594e813 / ce9152d4, 30.53 / 39.09 ms/step, 105.4 / 122.9 t/s, prefill 1,596 / 1,796, VRAM 30,646-30,650 | md5 0c0f4260 / b32927ec, 30.88 / 35.78 ms/step (3.16 / 4.68 tok/step), 102.2 / 130.6 t/s, prefill 1,676 / 1,897, VRAM 30,648-30,649 |
+| Pooled client-like A/B (`P1_BUILD_B=v31dev bash p1-pooled.sh v30 fn-xl-final.args r1205s9 X=0 X=0`) | v31dev 95.61 t/s, 31.8 ms/step, prefill 1,780 (v30 in that run 80.18 t/s, 1,369) | v31dev 94.70 t/s, 31.9 ms/step, 3.02 tok/step, prefill 1,871 t/s, peak 30,642-30,647 MiB; v30 82.80 t/s, 36.7 ms/step, 3.04 tok/step, prefill 1,744, peak 31,444-31,445 |
+| Flash-Next :M smoke, 8k request (np 2, unified KV) | 99.91 t/s, 30.0 ms/step, prefill 1,865 | 2 runs: 102.5 t/s (201 of 300 tokens from drafts, 29.6 ms/step), prefill 1,863 / 1,875; the same day with `GGML_CUDA_FA_SPARSE=0`: 100.5 / 101.6 t/s, prefill 1,889 / 1,879. Peak 30,692-30,693 MiB, no suspicious log line. (The first smoke of the chain gave 1,673 t/s prefill, not reproduced in 4 later runs.) |
+| TurboFable :HQ greedy (4 loads) | md5 07c66918 / 5acbd94c, 62.72 ms/step | same md5 on 4 loads, 61.8-62.5 / 65.0-65.4 ms/step, VRAM 21,271-21,306 |
+| Qwen3.5-122B :XL | no-spec md5 e19fd889, 2,172 pp / 44.01 t/s; MTP md5 d09e5b25, 63.6-64.3 t/s | same md5; 2,098 / 2,181 pp, 44.15 / 44.12 t/s; MTP 63.77 / 64.31 t/s, VRAM 30,151 |
+
+- Text: the Flash-Next texts change (no-spec, MTP, :M). Reason: the sparse kernel sums each query's softmax over its list in list order and splits the K/V blocks between CUDA blocks at other points than the dense kernel, so the prefill hidden states differ in the last bits. With `GGML_CUDA_FA_SPARSE=0` the :M smoke gives the old texts (5c61334f). TurboFable and 122B have no `n_kv_max` hint: same texts.
+- Determinism: Flash-Next MTP 4 loads, one text per request (0c0f4260 / b32927ec, `g2-s9fn.log`); the no-spec text twice ba8f0b4e on each of 2 builds of the change.
+- Verify batches: the second MTP request (n-gram drafts, long verify batches) goes from 39.09 to 35.78 ms/step at 4.68 tok/step (4.81 before; another text, so about 1 ms of this is text).
+- VRAM: unchanged in every run (the lists are at most 8 x `n_kv_max` entries per group of 8 queries, up to 34 MiB of pool memory at ubatch 2,048, freed after the call).
+- Tests: `test-backend-ops -o FLASH_ATTN_EXT` 4,576 OK, 0 FAIL on each GPU, before and after the ratio change (the cases of the wide lists were already in the merged test: gqa 12 with 9 / 16 / 32 / 64 / 256 / 1,027 queries, q8_0 and f16, 2 streams with 67 queries; no case added). Full `t1-tests.sh v31dev`: test-backend-ops 23,188 OK, only the known `MUL_MAT(type_a=f16,...,n=2105344,k=32)` fails; test-llama-archs 602 executed, `mistral4` on Meta failed once (1.28e-04, the unstable case of section 5, head 320: not on this path), a second run passed all 602.
+
+### Item 2: native q8_0 K/V read in the WMMA kernels (dropped)
+
+Dropped by the user 2026-12-04: judged not worth the rebase cost; rows-only q8_0 -> f16 conversion kept. Nothing was written or measured for it. For reference, figures seen in the traces of item 1: the conversion costs 0.4 ms per prefill ubatch at 8k cells, 7 ms at 200k (0.5% of the ubatch); upstream's mma kernel already carries K/V type parameters (`T_K`, `T_V`, `flash_attn_load_tile_impl`), so a later port would be one load-tile specialization, not a kernel copy.
+
+### Left after this section
+
+- The mask compaction for lists of 8 queries is slower than v30's at large fills (2.5 against 1.3 ms per call at 200k cells, 37 against 22 ms per ubatch). It scans the 8 mask rows of the whole cache; about 1% of the prefill at 200k, more at 850k cells.
+- The sparse kernel itself grows with the fill although the lists do not (67 ms per ubatch at 34k, 97 at 200k; v30 the same: 61 -> 92): probably the gather of each mask value from the full-width mask rows (not profiled). At 850k cells the mask (2,048 x 850k halves = 3.5 GB per ubatch) is the next cost to look at; not measured here (no model at that size on the rig).
+- Stream-k splits the work as if every list had the full length (8 x `n_kv_max`), so the blocks of a group are uneven. v30 had the same.
+- Under the break-even (about 10.2k cells) batches of more than 8 queries stay dense, as before this section.
