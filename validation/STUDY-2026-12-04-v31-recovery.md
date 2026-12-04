@@ -10,6 +10,12 @@ Start (given): pooled client-like v30 82.6 t/s / 35.6 ms/step / 2.94 tok/step / 
 - `k2_passes.py <label>=<prof dir>...` : per step, wall / busy / idle / dispatches of the big passes (verify or decode) and of the small ones (drafts), idle between passes; `K2_KERNELS=big|small` lists the kernels of one pass type.
 - `k3_seq.py <prof dir> [first] [count]` : the pass sequence (gap before, wall, busy, dispatches).
 - `g1-greedy.sh <tag> <build>...` : ab.sh greedy runs, no-spec then MTP, into `g1-<tag>.log`.
+- `dp2.sh` : decode-profile.sh with `DP_REPEAT` requests per load (`k1-builds.sh` uses it, `K1_REPEAT=2` analyses the second request).
+- `k4_gaps.py` : idle gaps by size and the big passes grouped by dispatch count (long verify batches, slow passes).
+- `k5_hipcalls.py` : the host's HIP calls per step (needs `K1_HIP=1`); `k6_apiseq.py` : the HIP call sequence of a mostly idle pass; `k7_bursts.py` : runs of blocking host copies.
+- `k8_before.py <prof dir> <kernel>` : what is dispatched before a kernel (which producers feed `quantize_q8_1`).
+- `h1-hoststacks.sh`, `h3-statecalls.sh` : gdb on the second request (stack samples; breakpoints on the batched state reads / writes).
+- `h2-hosttiming.sh <tag> <build>...` : `LLAMA_HOST_TIMING=1` on the greedy run.
 
 ## 2. Where the step time goes (traces of 2026-12-04, first GPU, per step)
 
@@ -57,5 +63,26 @@ Greedy baselines (`bash g1-greedy.sh <tag> <build>`: ab.sh, 2 requests per load;
 
 The second request is where most of the pooled gap sits: +23 ms per step against +5 for the first. The single-request traces above do not show it (few n-gram drafts), see 2b.
 
+## 2b. The second request of a load (n-gram drafters primed): where +23 ms per step came from
+
+Commands: `K1_REPEAT=2 K1_TOKENS=1024 bash k1-builds.sh fn-xl-final.args mtp2 v30 v31dev`, `K1_HIP=1 K1_REPEAT=2 bash k1-builds.sh fn-xl-final.args hip2 v31dev v30`, `bash h2-hosttiming.sh base v31dev v30`, `bash h3-statecalls.sh <build>`.
+
+- Traced: v30 41.5 ms/step, v31dev 68.4; GPU busy 26.3 vs 33.5, so 35 ms of each v31dev step is not GPU time (v30: 15).
+- `k4_gaps.py`: v31dev has 191 idle gaps of 50-150 us per step (13.8 ms/step), v30 has 11 (0.8 ms). They sit in passes of 1,000-1,440 dispatches that are all `__amd_rocclr_copyBuffer` (wall 64-103 ms, busy 2-3 ms).
+- `k7_bursts.py`: runs of 5,617 blocking copies (hipMemcpyAsync + hipStreamSynchronize pairs), 13 per 93 steps, 167-270 ms each. v30: runs of 576, 21-31 ms each.
+- `h3-statecalls.sh`: the runs are `common_prompt_checkpoint::update_tgt` (state_seq_get_data, PARTIAL_ONLY) before a draft longer than n_rs_seq = 3 and `load_tgt` after its partial acceptance: 181 tensor ranges per call through `ggml_backend_tensor_get_n` / `set_n`. The meta buffer had no batched entry points, so every piece of every range (about 31 per range: the recurrent state is head-interleaved across the two devices) was one blocking copy. The target context runs with upstream's `rs_replay` recurrent memory (122.9 MiB instead of v30's 450 MiB of snapshot planes, hence the lower VRAM peak), which writes more ranges than v30's layout.
+- `LLAMA_HOST_TIMING`, host time between decode calls outside synchronize, per batch call in the second request: v31dev 5.4 / 3.3 / 9.5 ms, v30 0.65 / 0.58 / 0.11 ms.
+- Not a kernel matter, and not fixable here: upstream 7df8b876b (#31350) restores the checkpoint after every partially accepted draft longer than n_rs_seq (`n_draft > n_rs_seq`) and replays the accepted prefix as one more batch. v30 restored only when the rollback itself was longer (`n_rollback > n_rs_seq`). So v31dev runs more restores and more replay batches than v30 on n-gram heavy text, by design of an upstream correctness fix.
+- Graph capture: both builds re-capture when the verify batch size changes (hipGraphInstantiate 6.5 vs 3.7 per step, hipGraphExecDestroy 6.3 vs 0.1, hipGraphExecUpdate 8.7 vs 7.4, direct hipLaunchKernel 1,415 vs 608 per step, all in the second request). v31dev keys graphs by first node only and updates in place without a bound (v30: one graph per token count, at most 32 in-place updates per instance). Not changed, see the open items. VRAM after the second request: v31dev +6 MiB (31,117 -> 31,123), v30 flat.
+
 ## 3. Ports, one at a time
+
+Each line: what, why (measured gap), result. Greedy = `g1-greedy.sh` (ab.sh, second request for no-spec; MTP request 1 / request 2). Text changes move MTP ms/step by about 1 ms, the no-spec run always has 1,024 steps.
+
+| # | port | no-spec ms/step | MTP req 1 | MTP req 2 | notes |
+|---|---|---|---|---|---|
+| 0 | start | 25.61 | 37.66 ms (3.18 tok/step), 84.4 t/s | 57.63 (4.11), 71.3 t/s | |
+| 1 | sparse tile kernel for QSA batches of up to 8 queries on RDNA4 (upstream's HIP sparse tile path was GCN only; selection in `fattn.cu`, the DKQ 256 instance compiled for RDNA4) | 24.94 | 38.34 (3.26) | 46.83 (3.71) | per call: dense tile 167 us -> sparse 31 us + mask compaction 25 us; the f16 copy of the whole q8_0 cache stays (54 us per layer) |
+| 2 | meta buffer `get_tensor_n` / `set_tensor_n`: the pieces of a batched state read / write go to each device in one batched call (async copies, one synchronize) | - | 37.81 (3.26) | 43.28 (3.71), 85.6 t/s | a checkpoint or restore: 170-270 ms -> about 35 ms (v30: 21-31 ms with 576 copies); host time between decode calls 5.4-9.5 -> 1.3-2.4 ms per batch call in the second request |
+| 3 | BF16 mat-vec up to 5 columns on RDNA4 (indexer projections left `mul_mat_f`); F32 mat-vec: 4 rows per block for many rows, 512 / 1024-thread blocks for fewer rows than CUs (`mul_mat_vec_f32_rows`, in `mmvf.cu`); q8_0 -> f16 conversion of the listed rows only when that converts fewer elements | 24.16 | 35.25 (3.29), 93.3 t/s | 46.63 (5.07), 108.6 t/s | test-backend-ops MUL_MAT: only the known f16 n=2105344 failure; FLASH_ATTN_EXT 4574 OK |
 

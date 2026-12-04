@@ -1438,6 +1438,7 @@ struct ggml_tensor_extra_gpu {
 // defined in graph.cuh
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
+struct ggml_cuda_q8_1_reuse;
 
 struct ggml_backend_cuda_context {
     int device;
@@ -1476,6 +1477,9 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+
+    // q8_1 copies of mat-vec inputs, see q8-1-reuse.cuh
+    std::unique_ptr<ggml_cuda_q8_1_reuse> q8_1_reuse;
 
     ~ggml_backend_cuda_context();
 

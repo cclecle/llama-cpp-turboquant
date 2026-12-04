@@ -1,6 +1,7 @@
 #include "mmvq.cuh"
 #include "mmvk.cuh"
 #include "moe-tiered.cuh"
+#include "q8-1-reuse.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -1568,6 +1569,147 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// the tensor that holds the data of t and the offset of t in it: pure views are followed, an in-place op holds new data
+static const ggml_tensor * ggml_cuda_q8_1_root(const ggml_tensor * t, size_t & offs) {
+    offs = 0;
+    while (t->view_src != nullptr &&
+            (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE)) {
+        offs += t->view_offs;
+        t     = t->view_src;
+    }
+    return t;
+}
+
+void ggml_cuda_q8_1_reuse_invalidate(ggml_backend_cuda_context & ctx) {
+    if (ctx.q8_1_reuse) {
+        for (auto & e : ctx.q8_1_reuse->entries) {
+            e.valid = false;
+        }
+        ctx.q8_1_reuse->cgraph = nullptr;
+    }
+}
+
+void ggml_cuda_q8_1_reuse_set_node(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ctx.q8_1_reuse) {
+        ctx.q8_1_reuse = std::make_unique<ggml_cuda_q8_1_reuse>();
+    }
+    ctx.q8_1_reuse->cgraph = cgraph;
+    ctx.q8_1_reuse->i_node = i;
+    ggml_cuda_q8_1_reuse_written(ctx, cgraph->nodes[i]);
+}
+
+void ggml_cuda_q8_1_reuse_written(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    if (!ctx.q8_1_reuse || node->view_src == nullptr) {
+        return;
+    }
+    size_t offs = 0;
+    if (ggml_cuda_q8_1_root(node, offs) != node) {
+        return; // a pure view
+    }
+    const ggml_tensor * root = ggml_cuda_q8_1_root(node->view_src, offs);
+    for (auto & e : ctx.q8_1_reuse->entries) {
+        e.valid = e.valid && e.root != root;
+    }
+}
+
+void * ggml_cuda_q8_1_reuse_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const size_t q8_1_size, bool & inserted) {
+    if (!ctx.q8_1_reuse) {
+        ctx.q8_1_reuse = std::make_unique<ggml_cuda_q8_1_reuse>();
+    }
+    auto & reuse = *ctx.q8_1_reuse;
+
+    size_t src1_offs = 0;
+    const ggml_tensor * src1_root = ggml_cuda_q8_1_root(src1, src1_offs);
+    const int64_t ne10  = src1->ne[0];
+    const int64_t nrows = src1->ne[1]*src1->ne[2]*src1->ne[3];
+
+    ggml_cuda_q8_1_reuse::entry * entry = nullptr;
+    for (auto & e : reuse.entries) {
+        if (e.valid && e.root == src1_root && e.offs == src1_offs && e.ne0 == ne10 && e.nrows == nrows &&
+                (nrows == 1 || e.row_stride == src1->nb[1])) {
+            entry = &e;
+            break;
+        }
+    }
+    inserted = entry == nullptr;
+    if (entry == nullptr) {
+        // an invalid entry, else the least recently used one, takes the new copy
+        entry = &reuse.entries[0];
+        for (auto & e : reuse.entries) {
+            if (!e.valid) {
+                entry = &e;
+                break;
+            }
+            if (e.last_use < entry->last_use) {
+                entry = &e;
+            }
+        }
+        if (q8_1_size > entry->size) {
+            void * buf = nullptr;
+            const size_t size = std::max(q8_1_size, 2*entry->size);
+            CUDA_CHECK(cudaMalloc(&buf, size));
+            entry->bufs.push_back(buf);
+            entry->size = size;
+        }
+        entry->valid      = true;
+        entry->root       = src1_root;
+        entry->offs       = src1_offs;
+        entry->ne0        = ne10;
+        entry->nrows      = nrows;
+        entry->row_stride = src1->nb[1];
+    }
+    entry->last_use = ++reuse.clock;
+    return entry->bufs.back();
+}
+
+ggml_cuda_q8_1_out ggml_cuda_q8_1_for_consumers(ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
+    ggml_cuda_q8_1_out out;
+    if (!ctx.q8_1_reuse || ctx.q8_1_reuse->cgraph == nullptr || ctx.curr_stream_no != 0 ||
+            t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] % QK8_1 != 0) {
+        return out;
+    }
+    const ggml_cgraph * cgraph = ctx.q8_1_reuse->cgraph;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+
+    // t is the node being computed or the last node of its fusion
+    int i_out = -1;
+    for (int j = ctx.q8_1_reuse->i_node; j < cgraph->n_nodes && j <= ctx.q8_1_reuse->i_node + 8; ++j) {
+        if (cgraph->nodes[j] == t) {
+            i_out = j;
+            break;
+        }
+    }
+    if (i_out < 0) {
+        return out;
+    }
+
+    for (int j = i_out + 1; j < cgraph->n_nodes && j <= i_out + 24; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if ((n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) || n->src[1] == nullptr || !ggml_is_quantized(n->src[0]->type)) {
+            continue;
+        }
+        // the mat-vec reads all of t from its start, as contiguous rows of whole q8_1 blocks
+        const ggml_tensor * as = n->src[1];
+        size_t offs = 0;
+        if (ggml_cuda_q8_1_root(as, offs) != t || offs != 0 || as->type != GGML_TYPE_F32 || !ggml_is_contiguous(as) ||
+                ggml_nelements(as) != ggml_nelements(t) || ggml_nrows(as) > MMVQ_MAX_BATCH_SIZE || as->ne[0] % QK8_1 != 0) {
+            continue;
+        }
+        // the float mat-vec reads src1 itself
+        if (ggml_cuda_should_use_mmvk(n->src[0]->type, cc, n->op == GGML_OP_MUL_MAT_ID ? n->ne[2] : n->ne[1])) {
+            continue;
+        }
+        const size_t q8_1_size = ggml_nrows(as) * GGML_PAD(as->ne[0], MATRIX_ROW_PADDING) * sizeof(block_q8_1)/QK8_1;
+        bool inserted = false;
+        // an existing copy is overwritten: t is being written again
+        out.ptr        = ggml_cuda_q8_1_reuse_get(ctx, as, q8_1_size, inserted);
+        out.ne0        = as->ne[0];
+        out.row_blocks = (int) (GGML_PAD(as->ne[0], MATRIX_ROW_PADDING)/QK8_1);
+        return out;
+    }
+    return out;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1700,12 +1842,23 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t  q8_1_size   = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+
+    // The q8_1 copy of an F32 src1 on the main stream is shared with the other mat-vecs that read it, see q8-1-reuse.cuh.
+    // With evenly strided rows [n, 1, T] (a MUL_MAT_ID src1) and [n, T] share a copy.
+    ggml_cuda_pool_alloc<char> src1_q8_1_tmp(ctx.pool());
+    char * src1_q8_1 = nullptr;
+    bool   quantize  = true;
+    if (src1->type == GGML_TYPE_F32 && ctx.curr_stream_no == 0 && src1->nb[2] == src1->nb[1]*ne11 && src1->nb[3] == src1->nb[2]*ne12) {
+        src1_q8_1 = (char *) ggml_cuda_q8_1_reuse_get(ctx, src1, q8_1_size, quantize);
+    } else {
+        src1_q8_1 = src1_q8_1_tmp.alloc(q8_1_size);
+    }
+    if (quantize) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1731,7 +1884,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
