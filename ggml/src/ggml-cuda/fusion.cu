@@ -171,8 +171,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    // fusion for ncols_dst = 1, and for q8_0 at the mat-vec batch sizes
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1 && !(src0->type == GGML_TYPE_Q8_0 && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE)) {
         return false;
     }
 
