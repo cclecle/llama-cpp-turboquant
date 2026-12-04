@@ -1,6 +1,8 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
 
+#include <climits>
+
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
 #    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -419,6 +421,16 @@ bool ggml_cuda_top_k_rows(const float * src, int * dst, int ncols, int nrows, in
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+#ifdef GGML_USE_HIP
+    // one dispatch per call instead of ten, same selection (ties take the lowest columns)
+    static const bool row_kernel = [] {
+        const char * env = getenv("GGML_CUDA_TOP_K_ROW"); // 0: always the multi-block radix select
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (row_kernel && ncols > 1024 && nrows <= INT_MAX && ggml_cuda_top_k_rows(src, dst, ncols, (int) nrows, k, stream)) {
+        return;
+    }
+#endif // GGML_USE_HIP
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
