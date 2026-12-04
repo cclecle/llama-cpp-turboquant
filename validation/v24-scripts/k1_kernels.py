@@ -20,7 +20,7 @@ cols = []
 for arg in sys.argv[1:]:
     label, d = arg.split('=', 1)
     t = json.load(open(d + '/answer.json'))['timings']
-    steps = t['predicted_n'] - t['draft_n_accepted']
+    steps = t['predicted_n'] - (t.get('draft_n_accepted') or 0)
     by = collections.defaultdict(list)
     for r in csv.DictReader(open(d + '/trace_kernel_trace.csv')):
         by[r.get('Agent_Id', '')].append((int(r['Start_Timestamp']), int(r['End_Timestamp']), r['Kernel_Name']))
