@@ -3226,7 +3226,8 @@ struct test_mul_mat_argmax_head : public test_case {
                 std::vector<float> data(t->ne[0]);
                 for (int64_t i = 0; i < t->ne[0]; ++i) {
                     const int64_t blk = i / 256;
-                    data[i] = u(gen) * (blk == 0 || blk == 5 ? 1.0f : 0.02f);
+                    // the energy sits in the default ranking blocks of the argmax head (2,7)
+                    data[i] = u(gen) * (blk == 2 || blk == 7 ? 1.0f : 0.02f);
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else {
