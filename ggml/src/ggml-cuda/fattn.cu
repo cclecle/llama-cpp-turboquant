@@ -133,14 +133,8 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     }
 
     if (GGML_CUDA_CC_IS_RDNA4(cc)) {
-        // decode and verify batches: one gather per query. The WMMA kernel has no sparse mode, it reads the whole cache.
-        // It takes the batches whose gathers read more rows than the cache holds.
-        static const int64_t dense_from = [] {
-            const char * env = getenv("GGML_CUDA_FA_SPARSE_Q"); // rows gathered per cache row from which the dense kernel runs, in percent
-            return env ? (int64_t) atoll(env) : (int64_t) 100;
-        }();
-        return DKQ == 256 && DV == 256 && n_kv >= 4096 && n_kv_max <= n_kv/4 &&
-            (Q->ne[1] <= 8 || Q->ne[1]*(int64_t) n_kv_max*100 <= n_kv*dense_from);
+        // decode and verify batches only: the WMMA kernel takes the larger batches, it has no sparse mode
+        return DKQ == 256 && DV == 256 && Q->ne[1] <= 8 && n_kv >= 4096 && n_kv_max <= n_kv/4;
     }
 
     if (GGML_CUDA_CC_IS_GCN(cc)) {
