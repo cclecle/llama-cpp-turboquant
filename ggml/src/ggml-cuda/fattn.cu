@@ -146,11 +146,6 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         return false;
     }
 
-    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
-        // decode and verify batches only: the WMMA kernel takes the larger batches, it has no sparse mode
-        return DKQ == 256 && DV == 256 && Q->ne[1] <= 8 && n_kv >= 4096 && n_kv_max <= n_kv/4;
-    }
-
     if (GGML_CUDA_CC_IS_GCN(cc)) {
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
@@ -823,15 +818,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_impl(const int device, 
             !dst->src[4] && K->ne[1] % MLA_PRE_BC == 0 && mask && mask->ne[2] == 1) {
         return BEST_FATTN_KERNEL_MLA_PREFILL;
     }
-
-#ifdef GGML_USE_HIP
-    // RDNA4: the sparse tile kernel gathers the few K/V rows a query can see, the other kernels read the whole cache.
-    if (GGML_CUDA_CC_IS_RDNA4(cc) && gqa_opt_applies && gqa_ratio % 2 == 0 && !dst->src[8] &&
-            ggml_cuda_flash_attn_ext_tile_may_use_sparse(Q->ne[0], V->ne[0], 2, ggml_get_op_params_f32(KQV, 2) != 0.0f) &&
-            ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
-        return BEST_FATTN_KERNEL_TILE;
-    }
-#endif // GGML_USE_HIP
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
