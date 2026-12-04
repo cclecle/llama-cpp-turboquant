@@ -529,6 +529,10 @@ struct ggml_backend_meta_buffer_context {
 
     int debug;
 
+    // pinned host memory for batched state reads / writes, allocated on first use
+    ggml_backend_buffer_ptr staging;
+    std::mutex              staging_mutex;
+
     ggml_backend_meta_buffer_context(
             ggml_backend_meta_simple_tensor_container & stc_static,
             ggml_backend_meta_simple_tensor_container & stc_compute_0,
@@ -2032,48 +2036,30 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
-// Pieces of the tensors of a batched read or write (set_tensor_n / get_tensor_n), per simple buffer.
-// They go to the simple buffers in one batched call each, instead of one blocking copy per piece.
-struct ggml_backend_meta_piece_batch {
-    struct list {
-        ggml_backend_buffer_t      buf;
-        std::vector<ggml_tensor *> tensors;
-        std::vector<size_t>        offsets;
-        std::vector<size_t>        sizes;
-        std::vector<size_t>        data_offsets;
-    };
-    std::vector<list> lists;
-    uintptr_t         data_base;
-
-    void add(ggml_tensor * simple_tensor, const void * data, size_t offset, size_t size) {
-        ggml_backend_buffer_t buf = simple_tensor->view_src ? simple_tensor->view_src->buffer : simple_tensor->buffer;
-        list * l = nullptr;
-        for (auto & cur : lists) {
-            if (cur.buf == buf) {
-                l = &cur;
-                break;
-            }
-        }
-        if (l == nullptr) {
-            lists.emplace_back();
-            l = &lists.back();
-            l->buf = buf;
-        }
-        l->tensors.push_back(simple_tensor);
-        l->offsets.push_back(offset);
-        l->sizes.push_back(size);
-        l->data_offsets.push_back((uintptr_t) data - data_base);
-    }
+// A batched read or write (get_tensor_n / set_tensor_n) first collects the pieces of all its tensors.
+// A piece is n_copies rows of size bytes, stride_tensor apart in a simple tensor and stride_data apart in the host data.
+struct ggml_backend_meta_piece {
+    ggml_tensor * t;
+    char        * data;
+    size_t        offset;
+    size_t        size;
+    size_t        n_copies;
+    size_t        stride_tensor;
+    size_t        stride_data;
 };
 
-static thread_local ggml_backend_meta_piece_batch * ggml_backend_meta_piece_batch_cur = nullptr;
+struct ggml_backend_meta_piece_plan {
+    std::vector<ggml_backend_meta_piece> pieces;
+    std::vector<size_t>                  call_begin; // first piece of each tensor of the batch
+};
 
-// strided copies stay one call each: a batch entry per row would not scale to whole caches
+static thread_local ggml_backend_meta_piece_plan * ggml_backend_meta_plan_cur = nullptr;
+
 static void ggml_backend_meta_piece_set_2d(ggml_tensor * simple_tensor, const void * data, size_t offset, size_t size,
         size_t n_copies, size_t stride_tensor, size_t stride_data) {
-    if (ggml_backend_meta_piece_batch_cur != nullptr && n_copies == 1) {
-        if (size != 0) {
-            ggml_backend_meta_piece_batch_cur->add(simple_tensor, data, offset, size);
+    if (ggml_backend_meta_plan_cur != nullptr) {
+        if (size != 0 && n_copies != 0) {
+            ggml_backend_meta_plan_cur->pieces.push_back({simple_tensor, (char *) const_cast<void *>(data), offset, size, n_copies, stride_tensor, stride_data});
         }
         return;
     }
@@ -2082,13 +2068,192 @@ static void ggml_backend_meta_piece_set_2d(ggml_tensor * simple_tensor, const vo
 
 static void ggml_backend_meta_piece_get_2d(const ggml_tensor * simple_tensor, void * data, size_t offset, size_t size,
         size_t n_copies, size_t stride_tensor, size_t stride_data) {
-    if (ggml_backend_meta_piece_batch_cur != nullptr && n_copies == 1) {
-        if (size != 0) {
-            ggml_backend_meta_piece_batch_cur->add(const_cast<ggml_tensor *>(simple_tensor), data, offset, size);
+    if (ggml_backend_meta_plan_cur != nullptr) {
+        if (size != 0 && n_copies != 0) {
+            ggml_backend_meta_plan_cur->pieces.push_back({const_cast<ggml_tensor *>(simple_tensor), (char *) data, offset, size, n_copies, stride_tensor, stride_data});
         }
         return;
     }
     ggml_backend_tensor_get_2d(simple_tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+}
+
+// The pieces of one tensor of a batch that fall into one simple tensor, and the range [lo, hi) they cover there.
+// On the device a split row is contiguous, so the pieces of a head-interleaved range usually tile [lo, hi) without gaps.
+struct ggml_backend_meta_slab {
+    ggml_tensor *       t;
+    size_t              lo;
+    size_t              hi;
+    std::vector<size_t> pieces;
+};
+
+static constexpr size_t GGML_BACKEND_META_STAGING_SIZE = 16u*1024*1024;
+
+static char * ggml_backend_meta_staging(ggml_backend_meta_buffer_context * buf_ctx) {
+    if (!buf_ctx->staging) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf_ctx->bufs[0].get()));
+        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host_buft == nullptr) {
+            return nullptr;
+        }
+        buf_ctx->staging.reset(ggml_backend_buft_alloc_buffer(host_buft, GGML_BACKEND_META_STAGING_SIZE));
+        if (!buf_ctx->staging || !ggml_backend_buffer_is_host(buf_ctx->staging.get())) {
+            buf_ctx->staging.reset();
+            return nullptr;
+        }
+    }
+    return (char *) ggml_backend_buffer_get_base(buf_ctx->staging.get());
+}
+
+// copy the bytes of the pieces of a slab that fall into [a, b) of the simple tensor, between the host data and stage
+static void ggml_backend_meta_slab_host_copy(const ggml_backend_meta_piece_plan & plan, const ggml_backend_meta_slab & slab,
+        size_t a, size_t b, char * stage, bool to_host) {
+    for (size_t ip : slab.pieces) {
+        const ggml_backend_meta_piece & p = plan.pieces[ip];
+        size_t i0 = 0;
+        size_t i1 = 1;
+        if (p.n_copies > 1) {
+            i0 = a < p.offset + p.size ? 0 : (a - p.offset - p.size)/p.stride_tensor + 1;
+            i1 = b <= p.offset ? 0 : std::min(p.n_copies, (b - p.offset + p.stride_tensor - 1)/p.stride_tensor);
+        }
+        for (size_t i = i0; i < i1; i++) {
+            const size_t r0 = p.offset + i*p.stride_tensor;
+            const size_t lo = std::max(r0, a);
+            const size_t hi = std::min(r0 + p.size, b);
+            if (lo >= hi) {
+                continue;
+            }
+            char * h = p.data + i*p.stride_data + (lo - r0);
+            char * s = stage + (lo - a);
+            if (to_host) {
+                memcpy(h, s, hi - lo);
+            } else {
+                memcpy(s, h, hi - lo);
+            }
+        }
+    }
+}
+
+// Run the pieces of a batched read or write. A slab without gaps is one device copy through pinned host memory,
+// then a host memcpy per piece. Other slabs keep one copy per piece.
+static void ggml_backend_meta_plan_run(ggml_backend_buffer_t buffer, const ggml_backend_meta_piece_plan & plan, bool to_host) {
+    std::vector<ggml_backend_meta_slab> slabs;
+    for (size_t ic = 0; ic < plan.call_begin.size(); ic++) {
+        const size_t p0 = plan.call_begin[ic];
+        const size_t p1 = ic + 1 < plan.call_begin.size() ? plan.call_begin[ic + 1] : plan.pieces.size();
+        const size_t s0 = slabs.size();
+        for (size_t ip = p0; ip < p1; ip++) {
+            const ggml_backend_meta_piece & p = plan.pieces[ip];
+            size_t is = s0;
+            while (is < slabs.size() && slabs[is].t != p.t) {
+                is++;
+            }
+            if (is == slabs.size()) {
+                slabs.push_back({p.t, SIZE_MAX, 0, {}});
+            }
+            slabs[is].lo = std::min(slabs[is].lo, p.offset);
+            slabs[is].hi = std::max(slabs[is].hi, p.offset + (p.n_copies - 1)*p.stride_tensor + p.size);
+            slabs[is].pieces.push_back(ip);
+        }
+    }
+    if (slabs.empty()) {
+        return;
+    }
+
+    ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
+    std::lock_guard<std::mutex> lock(buf_ctx->staging_mutex);
+    char * stage = ggml_backend_meta_staging(buf_ctx);
+
+    struct seg {
+        size_t slab;
+        size_t a;
+        size_t b;
+        size_t st; // offset in stage
+    };
+    std::vector<seg> segs;
+    size_t used = 0;
+
+    // all queued ranges: one batched copy per simple buffer, each synchronizes once
+    auto flush = [&]() {
+        if (segs.empty()) {
+            return;
+        }
+        if (!to_host) {
+            for (const seg & sg : segs) {
+                ggml_backend_meta_slab_host_copy(plan, slabs[sg.slab], sg.a, sg.b, stage + sg.st, false);
+            }
+        }
+        std::vector<ggml_backend_buffer_t> bufs;
+        for (const seg & sg : segs) {
+            const ggml_tensor * t = slabs[sg.slab].t;
+            ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+            if (std::find(bufs.begin(), bufs.end(), buf) == bufs.end()) {
+                bufs.push_back(buf);
+            }
+        }
+        for (ggml_backend_buffer_t buf : bufs) {
+            std::vector<ggml_tensor *> tensors;
+            std::vector<size_t> offsets;
+            std::vector<size_t> sizes;
+            std::vector<size_t> data_offsets;
+            for (const seg & sg : segs) {
+                ggml_tensor * t = slabs[sg.slab].t;
+                if ((t->view_src ? t->view_src->buffer : t->buffer) != buf) {
+                    continue;
+                }
+                tensors.push_back(t);
+                offsets.push_back(sg.a);
+                sizes.push_back(sg.b - sg.a);
+                data_offsets.push_back(sg.st);
+            }
+            if (to_host) {
+                std::vector<const ggml_tensor *> ctensors(tensors.begin(), tensors.end());
+                ggml_backend_tensor_get_n(ctensors.data(), stage, offsets.data(), sizes.data(), data_offsets.data(), ctensors.size());
+            } else {
+                ggml_backend_tensor_set_n(tensors.data(), stage, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+            }
+        }
+        if (to_host) {
+            for (const seg & sg : segs) {
+                ggml_backend_meta_slab_host_copy(plan, slabs[sg.slab], sg.a, sg.b, stage + sg.st, true);
+            }
+        }
+        segs.clear();
+        used = 0;
+    };
+
+    for (size_t is = 0; is < slabs.size(); is++) {
+        const ggml_backend_meta_slab & slab = slabs[is];
+        size_t payload = 0;
+        bool   rows_ok = true;
+        for (size_t ip : slab.pieces) {
+            const ggml_backend_meta_piece & p = plan.pieces[ip];
+            payload += p.size*p.n_copies;
+            rows_ok  = rows_ok && (p.n_copies == 1 || p.stride_tensor >= p.size);
+        }
+        if (stage == nullptr || !rows_ok || payload != slab.hi - slab.lo) {
+            // keep the order of the writes: run the queued ranges first
+            flush();
+            for (size_t ip : slab.pieces) {
+                const ggml_backend_meta_piece & p = plan.pieces[ip];
+                if (to_host) {
+                    ggml_backend_tensor_get_2d(p.t, p.data, p.offset, p.size, p.n_copies, p.stride_tensor, p.stride_data);
+                } else {
+                    ggml_backend_tensor_set_2d(p.t, p.data, p.offset, p.size, p.n_copies, p.stride_tensor, p.stride_data);
+                }
+            }
+            continue;
+        }
+        for (size_t a = slab.lo; a < slab.hi; ) {
+            if (used >= GGML_BACKEND_META_STAGING_SIZE) {
+                flush();
+            }
+            const size_t b = std::min(slab.hi, a + (GGML_BACKEND_META_STAGING_SIZE - used));
+            segs.push_back({is, a, b, used});
+            used = GGML_PAD(used + (b - a), 256);
+            a = b;
+        }
+    }
+    flush();
 }
 
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -2398,46 +2563,32 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 
 static void ggml_backend_meta_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
-    GGML_UNUSED(buffer);
-    ggml_backend_meta_piece_batch batch;
-    batch.data_base = UINTPTR_MAX;
+    ggml_backend_meta_piece_plan plan;
+    ggml_backend_meta_plan_cur = &plan;
     for (size_t i = 0; i < n_tensors; i++) {
-        batch.data_base = std::min(batch.data_base, (uintptr_t) data[i]);
-    }
-
-    ggml_backend_meta_piece_batch_cur = &batch;
-    for (size_t i = 0; i < n_tensors; i++) {
+        plan.call_begin.push_back(plan.pieces.size());
         if (sizes[i] != 0) {
             ggml_backend_tensor_set(tensors[i], data[i], offsets[i], sizes[i]);
         }
     }
-    ggml_backend_meta_piece_batch_cur = nullptr;
+    ggml_backend_meta_plan_cur = nullptr;
 
-    for (auto & l : batch.lists) {
-        ggml_backend_tensor_set_n(l.tensors.data(), (const void *) batch.data_base, l.offsets.data(), l.sizes.data(), l.data_offsets.data(), l.tensors.size());
-    }
+    ggml_backend_meta_plan_run(buffer, plan, /*to_host =*/ false);
 }
 
 static void ggml_backend_meta_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
-    GGML_UNUSED(buffer);
-    ggml_backend_meta_piece_batch batch;
-    batch.data_base = UINTPTR_MAX;
+    ggml_backend_meta_piece_plan plan;
+    ggml_backend_meta_plan_cur = &plan;
     for (size_t i = 0; i < n_tensors; i++) {
-        batch.data_base = std::min(batch.data_base, (uintptr_t) data[i]);
-    }
-
-    ggml_backend_meta_piece_batch_cur = &batch;
-    for (size_t i = 0; i < n_tensors; i++) {
+        plan.call_begin.push_back(plan.pieces.size());
         if (sizes[i] != 0) {
             ggml_backend_tensor_get(tensors[i], data[i], offsets[i], sizes[i]);
         }
     }
-    ggml_backend_meta_piece_batch_cur = nullptr;
+    ggml_backend_meta_plan_cur = nullptr;
 
-    for (auto & l : batch.lists) {
-        ggml_backend_tensor_get_n(l.tensors.data(), (void *) batch.data_base, l.offsets.data(), l.sizes.data(), l.data_offsets.data(), l.tensors.size());
-    }
+    ggml_backend_meta_plan_run(buffer, plan, /*to_host =*/ true);
 }
 
 static void ggml_backend_meta_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
