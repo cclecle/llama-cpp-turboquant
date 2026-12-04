@@ -1,0 +1,52 @@
+# v31 (upstream 1579b0254 port): Flash-Next :XL step-cost recovery (2026-12-04)
+
+Goal: Flash-Next :XL with MTP on v31dev back to v30's step cost (pooled <= ~36.3 ms/step, no-spec decode >= ~42 t/s, prefill not worse), Qwen3.5-122B unchanged, VRAM peak <= 31,444 MiB per card.
+
+Start (given): pooled client-like v30 82.6 t/s / 35.6 ms/step / 2.94 tok/step / prefill 1,746; v31dev 71.3 / 41.5 / 2.96 / 1,665. Greedy no-spec v30 1,922 pp / 42.9 tg (23.3 ms/step), v31dev 1,898 / 39.2 (25.5).
+
+## 1. Tools (validation/v31-scripts, copied to /mnt/gguf/r9v/bench)
+
+- `k1-builds.sh <args> <tag> <build>...` : rocprofv3 kernel trace of each build on one args file (32k prompt, 512 tokens, greedy), kernel table side by side (`k1_kernels.py`, fixed for no-spec runs).
+- `k2_passes.py <label>=<prof dir>...` : per step, wall / busy / idle / dispatches of the big passes (verify or decode) and of the small ones (drafts), idle between passes; `K2_KERNELS=big|small` lists the kernels of one pass type.
+- `k3_seq.py <prof dir> [first] [count]` : the pass sequence (gap before, wall, busy, dispatches).
+- `g1-greedy.sh <tag> <build>...` : ab.sh greedy runs, no-spec then MTP, into `g1-<tag>.log`.
+
+## 2. Where the step time goes (traces of 2026-12-04, first GPU, per step)
+
+Commands: `bash k1-builds.sh fn-xl-final.args mtp v30 v31dev`, `bash k1-builds.sh fn-xl-final-nospec.args nospec v30 v31dev`. Traced numbers carry the rocprofv3 overhead (about +3 us per dispatch).
+
+| MTP step (traced) | v30 | v31dev |
+|---|---:|---:|
+| wall | 38.3 ms | 47.2 ms |
+| kernels | 2,901 | 3,895 |
+| GPU busy | 24.8 ms | 28.9 ms |
+| verify pass: wall / busy / dispatches | 29.5 / 20.5 / 2,640 | 36.0 / 24.1 / 3,587 |
+| MTP state pass (after verify) | 0.8 ms, 37 k | 1.03 ms, 70 k (+ a 3-copy pass) |
+| 3 draft passes, each | 1.25 ms, 81 k | 1.42-1.48 ms, 84 k |
+| extra copy pass before the verify | - | 0.6 ms wall (11 copies, 49 us busy) |
+
+| no-spec step (traced) | v30 | v31dev |
+|---|---:|---:|
+| wall | 29.4 ms | 32.2 ms |
+| kernels | 2,602 | 3,209 |
+| GPU busy | 19.0 ms | 20.3 ms |
+
+Ranked gaps (us per step per GPU, MTP trace; no-spec in brackets):
+
+| # | what | v30 | v31dev | gap |
+|---|---|---|---|---|
+| 1 | QSA attention of the verify batch | sparse mma (1,16), q8_0 in place: 562 + fixup 87 + lists 30 | dense `flash_attn_tile<256,256,4,4>` on an f16 copy: 2,140 + `dequantize_block_q8_0_f16` 694 + combine 61 | +2.2 ms [no-spec: vec kernel dense 1,221 vs 595: +0.67] |
+| 2 | `quantize_q8_1` launches | 167 x, 223 us | 658 x, 812 us | +0.6 ms busy, +491 dispatches (~+1.5 ms of gaps) [+398 x, +0.45] |
+| 3 | F32 mat-vec (router, gates, HC) | `mul_mat_vec_f` 215 x 605 + `mul_mat_vec_f32_rows` 48 x 545 | `mul_mat_vec_f<float,float,4,256>` 263 x 1,956 | +0.8 ms [+0.64] |
+| 4 | BF16 indexer projections, 4 columns | `mul_mat_vec_f` bf16 24 x 245 | `mul_mat_f` bf16 24 x 1,050 | +0.8 ms [0] |
+| 5 | scale / silu chains | `scale_unary_scale` 106 x 145 | `scale_f32` 121 + `unary silu` 108 + gated silu 48: 296 us | +0.15 ms busy, +170 dispatches [+113] |
+| 6 | indexer + top-k | sgemm + `top_k_row` + qsa_pool/expand: ~860 us, ~95 x | lightning_indexer + radix (4 select + 4 histogram per layer) + get_rows + top_k_mask: ~950 us, ~200 x | +0.1 ms busy, +100..170 dispatches |
+| 7 | RCCL all-reduce | 2,603 | 2,939 | +0.34 ms (wait for the slower GPU, follows the others) |
+| 8 | host side of the draft loop | | | about +2 ms traced: draft passes +0.2 ms each, an 11-copy pass before each verify (0.6 ms), state pass +0.25 ms |
+| - | norms / rope | 969 us | 501 us (`rms_norm_mul_rope`) | -0.47 ms (v31dev better) |
+| - | dense q8_0 mat-vec | 455 x 6,281 us (tall-K, fused GLU variants) | 506 x 6,280 us | 0 busy, +50 dispatches |
+
+The verify pass holds +6.5 ms of the +8.9 ms traced (busy +3.6, idle +2.9 for +950 dispatches); the draft side about +2.2 ms.
+
+## 3. Ports, one at a time
+
