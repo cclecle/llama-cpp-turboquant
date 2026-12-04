@@ -207,6 +207,25 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
+    // RDNA4 (WMMA): only the lists of 8 queries at (256, 256, 8, 8), for batches the sparse tile kernel does not take.
+    // The kernel stops at the length of each list and the lists of neighbour queries overlap.
+    // GGML_CUDA_FA_SPARSE=0: dense. GGML_CUDA_FA_SPARSE_MIN_RATIO: min K/V rows per n_kv_max, in percent.
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+        static const bool enabled = [] {
+            const char * env = getenv("GGML_CUDA_FA_SPARSE");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        static const int64_t min_ratio_percent = [] {
+            const char * env = getenv("GGML_CUDA_FA_SPARSE_MIN_RATIO");
+            return env != nullptr ? atoi(env) : 200;
+        }();
+        return enabled && amd_wmma_available(cc) && ncols1 == 8 && ncols2 == 8 &&
+            Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] > 8 && Q->ne[2] / K->ne[2] > 4 &&
+            !dst->src[5] && !dst->src[8] && mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+            mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+            K->ne[1] >= 4096 && 100*K->ne[1] >= min_ratio_percent*n_kv_max;
+    }
+
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
@@ -302,6 +321,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
     if (ggml_cuda_fattn_band_wmma_applies(cc, dst, true)) {
+        return 8;
+    }
+
+    // the sparse lists of 8 queries exist at ncols2 = 8 only
+    if (GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
         return 8;
     }
 

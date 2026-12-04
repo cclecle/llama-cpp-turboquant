@@ -16,7 +16,7 @@
 --sleep-idle-seconds
 1800
 --slot-save-path
-/mnt/cache
+/mnt/cache/bench/slots
 --slots
 --model-draft
 /mnt/gguf/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf

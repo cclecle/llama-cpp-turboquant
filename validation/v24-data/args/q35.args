@@ -39,7 +39,7 @@ auto
 --sleep-idle-seconds
 1800
 --slot-save-path
-/mnt/cache
+/mnt/cache/bench/slots
 --slots
 --spec-draft-cpu-kv-cells
 on
