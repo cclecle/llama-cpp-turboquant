@@ -217,33 +217,6 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 #endif // !defined(GGML_USE_MUSA)
 }
 
-// RDNA4 verify band: head 256, 5 to 8 Q heads per K/V head, 2 to 8 queries.
-// The tile kernel folds only 2 heads there and reads K/V once per head pair. The WMMA kernel takes the GQA group in ncols2 = 8.
-// GGML_HIP_FA_BAND_WMMA=0: the tile kernel.
-static bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst, const bool gqa_opt) {
-    static const bool enabled = [] {
-        const char * env = getenv("GGML_HIP_FA_BAND_WMMA");
-        return env == nullptr || atoi(env) != 0;
-    }();
-    if (!enabled || !gqa_opt || !GGML_CUDA_CC_IS_RDNA4(cc) || !amd_wmma_available(cc)) {
-        return false;
-    }
-
-    const ggml_tensor * Q = dst->src[0];
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
-
-    // not with a bias, K/V rows or the log-sum-exp output
-    if (dst->src[4] || dst->src[5] || dst->src[8]) {
-        return false;
-    }
-
-    const int gqa_ratio = Q->ne[2] / K->ne[2];
-
-    return Q->ne[1] >= 2 && Q->ne[1] <= 8 && Q->ne[3] == 1 && Q->ne[0] == 256 && V->ne[0] == 256 &&
-        gqa_ratio > 4 && gqa_ratio <= 8 && ggml_get_op_params_f32(dst, 2) == 0.0f;
-}
-
 template <int DKQ, int DV, int ncols2, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;

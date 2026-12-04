@@ -59,6 +59,42 @@ static inline bool ggml_cuda_fattn_has_shared_mask(const ggml_tensor * dst) {
     return (dst->src[3] != nullptr && dst->src[3]->ne[2] == 1) || ggml_cuda_fattn_kq_derived(dst);
 }
 
+// RDNA4 verify band: head 256, 5 to 8 Q heads per K/V head, 2 to 8 queries.
+// The tile kernel folds only 2 heads there and reads K/V once per head pair. The WMMA kernel takes the GQA group in ncols2 = 8.
+// Each output tile gets a fixed number of blocks, more than fit at once: a block is bandwidth-bound.
+// GGML_HIP_FA_BAND_WMMA=0: the tile kernel. GGML_HIP_FA_BAND_WMMA_SPLIT: blocks per output tile, default one per CU.
+static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst, const bool gqa_opt) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_FA_BAND_WMMA");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || !gqa_opt || !GGML_CUDA_CC_IS_RDNA4(cc) || !amd_wmma_available(cc)) {
+        return false;
+    }
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    // not with a bias, K/V rows or the log-sum-exp output
+    if (dst->src[4] || dst->src[5] || dst->src[8]) {
+        return false;
+    }
+
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+
+    return Q->ne[1] >= 2 && Q->ne[1] <= 8 && Q->ne[3] == 1 && Q->ne[0] == 256 && V->ne[0] == 256 &&
+        gqa_ratio > 4 && gqa_ratio <= 8 && ggml_get_op_params_f32(dst, 2) == 0.0f;
+}
+
+static inline int ggml_cuda_fattn_band_wmma_split() {
+    static const int split = [] {
+        const char * env = getenv("GGML_HIP_FA_BAND_WMMA_SPLIT");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return split;
+}
+
 static __device__ __forceinline__ bool kq_derived_visible(
         const int pos, const int yx, const int lo, const int hi, const int yx_t) {
     return pos >= lo && (pos < hi || (pos == hi && (unsigned) yx <= (unsigned) yx_t));
@@ -1651,8 +1687,10 @@ void launch_fattn(
             return tiles_efficiency_percent < 75;
         };
 
-        const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        const bool band_wmma    = ncols1 == 2 && ncols2 == 8 && ggml_cuda_fattn_band_wmma_applies(cc, KQV, true);
+        const int  band_split   = ggml_cuda_fattn_band_wmma_split() > 0 ? ggml_cuda_fattn_band_wmma_split() : nsm;
+        const int  max_blocks   = band_wmma ? band_split*ntiles_dst : max_blocks_per_sm*nsm;
+        const bool use_stream_k = band_wmma || should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
