@@ -495,9 +495,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             auto buft = ggml_backend_buffer_get_type(cache->buffer);
-            // all the KV of the layer is in host memory: the matrix still goes to the layer's device,
+            // the KV of the layer is in host memory: the matrix still goes to the layer's device,
             // a host matrix moves the rotations (and the attention after them) to the CPU
-            if (!(is_k ? layer.k[KV_BANK_DEV] : layer.v[KV_BANK_DEV])) {
+            if (ggml_backend_buft_is_host(buft)) {
                 if (auto * dev = model.dev_layer(layer.il)) {
                     buft = ggml_backend_dev_buffer_type(dev);
                 }
