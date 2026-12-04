@@ -1308,7 +1308,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_split_state split_state;
         switch (tensor->op) {
             case GGML_OP_NONE: {
-                if (tensor->view_src != nullptr) {
+                if (tensor->view_src != nullptr && tensor->src[0] != nullptr && ggml_are_same_shape(tensor, tensor->src[0])) {
+                    // dependency node of ggml_backend_sched: a full view of src[0], which can be a reshaped view of view_src
+                    split_state = src_ss[0];
+                } else if (tensor->view_src != nullptr) {
                     // full-tensor view created with ggml_view_tensor, transparent for the split state
                     split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
                 } else {
