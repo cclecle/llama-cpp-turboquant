@@ -1002,7 +1002,8 @@ def test_restore_rejects_different_kv_type():
         src.stop()
 
     # a different K cache type changes the row size recorded per layer
-    dst = _parallel_server(1, ctk="q8_0")
+    # (f32: a quantized type must divide the head size, 8 on this model)
+    dst = _parallel_server(1, ctk="f32")
     dst.start()
     try:
         res = dst.make_request("POST", "/slots/0?action=restore", data={"filename": filename})

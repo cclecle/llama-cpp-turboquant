@@ -7,7 +7,7 @@ cd /mnt/gguf/r9v/bench
 b=$1; g=$2; shift 2
 B=/opt/llamacpp/llama-cpp-mine-$b/build3/bin
 W=/mnt/gguf/r9v/bench/v31val
-rm -rf $W/store; cp -a /opt/llamacpp-config $W/store; rm -rf $W/store/.git
+mkdir -p $W/slots-router; rm -rf $W/store; cp -a /opt/llamacpp-config $W/store; rm -rf $W/store/.git
 pgrep -x llama-server > /dev/null && { echo "a llama-server is running"; exit 1; }
 if [ $g = SINGLEGPU ]; then
   dev=0; flags="-t 8 -tb 8 --cpu-range 0-7 --cpu-strict 1 --cpu-range-batch 0-7 --cpu-strict-batch 1"

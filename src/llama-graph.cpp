@@ -3287,7 +3287,8 @@ void llm_graph_context::build_attn_inp_kq_derived(
     }
 
     // a model with KV-shared layers can read the packed mask on the host to prune its rows, so the mask has to stay in the graph
-    if (hparams.n_layer_kv_from_start > 0) {
+    // (n_layer_kv_from_start == n_layer: no shared layer, e.g. gemma4 with shared_kv_layers = 0)
+    if (hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer) {
         return;
     }
 
