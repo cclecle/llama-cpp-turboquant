@@ -1986,8 +1986,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 for (int j = 0; j < GGML_MAX_SRC && t->src[j]; ++j) {
                     fprintf(stderr, "%s(%s) ", t->src[j]->name, ggml_op_name(t->src[j]->op));
                 }
-                fprintf(stderr, "
-");
+                fputc(10, stderr);
             }
         }
     }
