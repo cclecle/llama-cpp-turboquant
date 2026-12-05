@@ -1975,9 +1975,9 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // TMPDUMP
-    if (i == 0 && cgraph->n_nodes > 500 && getenv("GGML_CUDA_DUMP_NODES")) {
+    if (cgraph->n_nodes > 200 && getenv("GGML_CUDA_DUMP_NODES")) {
         static int dumped = 0;
-        if (dumped++ < 2) {
+        static const ggml_cgraph * last = nullptr; if (last != cgraph && dumped++ < 3 && (last = cgraph)) {
             for (int k = 0; k < cgraph->n_nodes; ++k) {
                 const ggml_tensor * t = cgraph->nodes[k];
                 fprintf(stderr, "NODE %d %s%s [%s] ne=%lld,%lld,%lld src=", k, ggml_op_name(t->op),
