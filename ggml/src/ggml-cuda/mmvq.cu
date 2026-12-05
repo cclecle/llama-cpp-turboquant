@@ -1265,6 +1265,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
     // RDNA4: a short K (qwen4exp hc_up: 8192 rows of 256) left 7 of the 8 warps of a row idle.
+    // Only for rows one warp covers in a single iteration: K = 512 q8_0 and K = 2048 Q5_K measured slower with it.
     static const bool small_k_rdna4 = [] {
         const char * env = getenv("GGML_CUDA_MMVQ_SMALL_K"); // 0: one row per block
         return env == nullptr || atoi(env) != 0;
@@ -1300,7 +1301,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
-                (GGML_CUDA_CC_IS_RDNA(cc) && !(small_k_rdna4 && table_id == MMVQ_PARAMETERS_RDNA4))) {
+                (GGML_CUDA_CC_IS_RDNA(cc) && !(small_k_rdna4 && table_id == MMVQ_PARAMETERS_RDNA4 && blocks_per_row_x <= blocks_per_iter_1warp))) {
             use = false;
         }
 
