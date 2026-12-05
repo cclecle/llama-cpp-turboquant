@@ -41,3 +41,43 @@ Tools: `validation/v31-scripts/q4args.py` (arg files from the production rungs),
 5. MTP output head: top-k / argmax head as on the fork's shared-head path instead of the full vocabulary mat-vec.
 6. Dual rungs: a Q6-file dual ladder as an option (14% faster decode than Q8_K_XL, 2x the context).
 7. Launch count (2,100 per token): fusion candidates from the k1 table (scale, sigmoid, rms_norm, hc pre/post, quantize_q8_1).
+
+## Wave 1 results (2026-12-05, dev tree; v31 = before, v31dev = after)
+
+Correction: plan item 2 was a misreading. The 332 Q8_0 launches per step are the dense matrices of each layer, not one
+launch per expert. Real finding: mat-vecs on 8,192 rows of K = 256 (hc_up) ran with 7 of 8 warps idle.
+
+- Short-row mat-vec on RDNA4 (`GGML_CUDA_MMVQ_SMALL_K`, rows one warp covers in one iteration): hc_up 17 -> 5.5 us, same text.
+- Fusions (`GGML_CUDA_HC_FUSE` bits): scale+view+silu (+q8_1 copy), sigmoid+scale into hc_post, sigmoid+mul+add
+  (shared expert gate; changes rounding). 2,112 -> ~1,710 launches per token.
+- Item 5 (MTP head): no change. The fork's fast top-k is already on this path; host sampling ~1 sample in 60.
+
+| run (32k prompt, greedy) | before | after |
+|---|---|---|
+| Qwen4 single, all in VRAM, no drafts | 14.34 ms/step | 12.52 |
+| Qwen4 single :XL:SHQ, no drafts | 20.02 | 18.26 |
+| Qwen4 dual :HQ:XXL, no drafts | 16.72 | 14.97 |
+| Flash-Next :XL, no drafts | 22.14 | 20.51 |
+| Flash-Next :XL, drafts, pooled 6 runs | 95.96 t/s | 94.65 t/s (neutral) |
+
+Tests: test-backend-ops 23,188 OK (known MUL_MAT f16 failure only); test-llama-archs: mistral4 on Meta 1.00e-04 once (known unstable case).
+
+## Draft settings (m1 basket: 3 code + 3 general prompts, both passes, pooled)
+
+| setting | single :XL:SHQ | dual :HQ:XXL |
+|---|---:|---:|
+| no drafts | 54.9 t/s | 68.5 |
+| n_max 4, p_min 0 (first preset) | 54.6 | 77.3 |
+| n_max 3, p_min 0 | 59.8 | 83.7 |
+| n_max 2, p_min 0 (applied) | 66.3-67.1 | 89.3-90.6 |
+| n_max 1, p_min 0 | 66.1 | 84.8 |
+| n_max 2, p_min 0.5 / 0.75 | 61.4 / 58.0 | 52.2 / 48.8 |
+
+Dual with p_min > 0 is slower than no drafts. The server logs "backend offload failed for seq_id=0; using CPU sampler"
+under tensor split: the draft sampler runs on the CPU there (suspected cause, not verified).
+
+## Draft ubatch (`spec-draft-n-ubatch`, preset only)
+
+Same text md5 and tok/step at 512 / 256 / 128, prefill unchanged. MTP compute buffer: single :XL (ub 2048, 262k)
+2,038 -> 1,057 / 803 / 675 MiB; dual :HQ:XXL (458k) per card 1,736 -> 482 (256) / 330 (128). Applied: 256 on the 17 rungs,
+all load and answer on the release build. Rungs not resized yet (freed: ~1.2 GiB single :XL, ~1.3 GiB per card dual).
