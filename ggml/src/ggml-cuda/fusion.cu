@@ -1990,7 +1990,8 @@ static bool ggml_cuda_match_scale_view_silu(const ggml_cgraph * cgraph, int i) {
     if ((scale->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (unary->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return false;
     }
-    if (view->view_src != scale || unary->src[0] != view || !ggml_node_has_n_uses(cgraph, i + 1, 1)) {
+    // other readers of the view are fine: the scaled rows are still written
+    if (view->view_src != scale || unary->src[0] != view) {
         return false;
     }
     const ggml_tensor * src = scale->src[0];
@@ -2131,14 +2132,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             return env == nullptr ? 7 : atoi(env);
         }();
 
-        if (node->op == GGML_OP_SCALE && getenv("GGML_CUDA_DBG_SVS") && i + 2 < cgraph->n_nodes) { // TMPDBG
-            static int n = 0;
-            const ggml_tensor * v = cgraph->nodes[i + 1]; const ggml_tensor * u = cgraph->nodes[i + 2];
-            if (n++ < 12) fprintf(stderr, "SVS i=%d next=%s,%s match=%d vsrc=%d uses=%d ne=%lld/%lld offs=%lld nb1=%lld/%lld dj=%d,%d,%d flags=%d,%d%c", i, ggml_op_name(v->op), ggml_op_name(u->op),
-                (int) ggml_cuda_match_scale_view_silu(cgraph, i), (int) (v->view_src == node), (int) ggml_node_has_n_uses(cgraph, i + 1, 1), (long long) node->ne[0], (long long) v->ne[0], (long long) v->view_offs,
-                (long long) v->nb[1], (long long) node->nb[1], (int) disjoint(u, node), (int) disjoint(u, node->src[0]), (int) (node->data == node->src[0]->data || disjoint(node, node->src[0])),
-                (int) (node->flags & GGML_TENSOR_FLAG_COMPUTE), (int) (u->flags & GGML_TENSOR_FLAG_COMPUTE), 10);
-        }
         if ((hc_fuse & 1) && node->op == GGML_OP_SCALE && ggml_cuda_match_scale_view_silu(cgraph, i)) {
             ggml_tensor * unary = cgraph->nodes[i + 2];
             if (disjoint(unary, node) && disjoint(unary, node->src[0]) &&
