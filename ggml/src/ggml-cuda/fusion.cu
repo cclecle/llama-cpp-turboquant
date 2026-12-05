@@ -2126,7 +2126,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             return xh <= yl || yh <= xl;
         };
 
-        if (node->op == GGML_OP_SCALE && ggml_cuda_match_scale_view_silu(cgraph, i)) {
+        static const int hc_fuse = [] {
+            const char * env = getenv("GGML_CUDA_HC_FUSE"); // bit 0: scale+view+silu, 1: sigmoid+scale+hc_post, 2: sigmoid+mul+add
+            return env == nullptr ? 7 : atoi(env);
+        }();
+
+        if ((hc_fuse & 1) && node->op == GGML_OP_SCALE && ggml_cuda_match_scale_view_silu(cgraph, i)) {
             ggml_tensor * unary = cgraph->nodes[i + 2];
             if (disjoint(unary, node) && disjoint(unary, node->src[0]) &&
                     (node->data == node->src[0]->data || disjoint(node, node->src[0]))) {
@@ -2135,7 +2140,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             }
         }
 
-        if (node->op == GGML_OP_UNARY && ggml_cuda_match_sigmoid_scale_hc_post(cgraph, i)) {
+        if ((hc_fuse & 2) && node->op == GGML_OP_UNARY && ggml_cuda_match_sigmoid_scale_hc_post(cgraph, i)) {
             const int out_nodes[] = { i + 2 };
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
                 ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1], node->src[0]);
@@ -2144,7 +2149,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
 
         ggml_cuda_sigmoid_mul_add_match sma;
-        if (node->op == GGML_OP_UNARY && ggml_cuda_match_sigmoid_mul_add(cgraph, i, sma)) {
+        if ((hc_fuse & 4) && node->op == GGML_OP_UNARY && ggml_cuda_match_sigmoid_mul_add(cgraph, i, sma)) {
             ggml_tensor * add = cgraph->nodes[i + 2];
             if (disjoint(add, sma.gate) && (add->data == sma.a->data || disjoint(add, sma.a)) &&
                     (add->data == sma.b->data || disjoint(add, sma.b))) {
