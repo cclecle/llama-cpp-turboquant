@@ -81,3 +81,29 @@ under tensor split: the draft sampler runs on the CPU there (suspected cause, no
 Same text md5 and tok/step at 512 / 256 / 128, prefill unchanged. MTP compute buffer: single :XL (ub 2048, 262k)
 2,038 -> 1,057 / 803 / 675 MiB; dual :HQ:XXL (458k) per card 1,736 -> 482 (256) / 330 (128). Applied: 256 on the 17 rungs,
 all load and answer on the release build. Rungs not resized yet (freed: ~1.2 GiB single :XL, ~1.3 GiB per card dual).
+
+## Flash-Next after the same treatment (2026-12-05)
+
+User decisions: IQ4_XS rungs and files dropped; Q4_K_XL (:HQ) is now the normal line, Q5_K_XL (:VHQ) is now :HQ; VISION
+rungs added on the normal line.
+
+- Draft grid on the normal :XL (m1 basket, pooled, 12 requests): n_max 3 p_min 0 = 88.7 t/s (kept), n2 86.3, n4 81.5;
+  p_min 0.5 -> 63, 0.75 -> 50 (same CPU-sampler effect as Qwen4 dual). No change to the draft depth.
+- spec-draft-n-ubatch 256: same text, MTP compute 822 -> 567 MiB per card (~330 MiB of VRAM per card).
+- v31 uses ~1.2 GiB per card less than the build the rungs were sized on. Hot sets resized (one 32k request per rung,
+  release build v31; decode before -> after, free MiB on the fuller card):
+
+| rung | hot GiB | decode t/s | free |
+|---|---|---|---:|
+| :XL | 28 -> 31 | 91.8 -> 94.9 | 1,151 |
+| :M | 28 -> 31 | 91.9 -> 94.6 | 1,630 |
+| :S | 28 -> 32 | 92.1 -> 96.5 | 1,496 |
+| :HQ:XL | 28 -> 29 | 72.5 -> 74.4 | 1,175 |
+| :HQ:M | 28 -> 30 | 73.5 -> 75.9 | 1,188 |
+| :HQ:S | 28 -> 30 | 73.3 -> 76.2 | 1,566 |
+| :XL:VISION (new) | 28 | 91.6 | 1,605 (1,468 during an image request) |
+| :M:VISION (new) | 29 | 94.0 | 1,536 (1,399) |
+| :S:VISION (new) | 30 | not re-measured at 30 | 1,266 during an image request |
+
+Vision checked on :XL:VISION: the mtmd test image (a New York Times clipping) is described correctly, second request
+reuses the prompt cache (cache_n 340 of 344). Multi-slot rungs were probed with one request, not all slots at once.
