@@ -1974,6 +1974,23 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // TMPDUMP
+    if (i == 0 && cgraph->n_nodes > 500 && getenv("GGML_CUDA_DUMP_NODES")) {
+        static int dumped = 0;
+        if (dumped++ < 2) {
+            for (int k = 0; k < cgraph->n_nodes; ++k) {
+                const ggml_tensor * t = cgraph->nodes[k];
+                fprintf(stderr, "NODE %d %s%s [%s] ne=%lld,%lld,%lld src=", k, ggml_op_name(t->op),
+                        t->op == GGML_OP_UNARY ? ggml_unary_op_name(ggml_get_unary_op(t)) : "", t->name,
+                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+                for (int j = 0; j < GGML_MAX_SRC && t->src[j]; ++j) {
+                    fprintf(stderr, "%s(%s) ", t->src[j]->name, ggml_op_name(t->src[j]->op));
+                }
+                fprintf(stderr, "
+");
+            }
+        }
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
