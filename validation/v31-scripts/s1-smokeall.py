@@ -4,7 +4,7 @@
 # get exactly the args production would give them. Per rung: load, one short chat request (max_tokens 48, temperature 0),
 # unload. Prints one line per rung (load s, prompt / gen t/s, peak VRAM per card, first words) and a summary; rows in
 # v31val/s1-<build>-<group>.csv, router log in v31val/s1-router-<build>-<group>.log.
-# Options: only=<regex on the rung id>  skip=<regex>  ntok=48  conf=/opt/llamacpp-config  resume=1 (skip rungs already ok in the csv)
+# Options: only=<regex on the rung id>  skip=<regex>  ntok=48  conf=/opt/llamacpp-config  resume=1 (skip rungs already ok in the csv)  add=<ini to include>
 # One GPU job at a time; production must be stopped.
 import csv, json, os, re, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
 
@@ -19,6 +19,8 @@ CARDS = ('0000:03:00.0', '0000:07:00.0')
 os.makedirs(W + '/slots-router', exist_ok=True)
 shutil.rmtree(W + '/store', ignore_errors=True)
 shutil.copytree(opt.get('conf', '/opt/llamacpp-config'), W + '/store', ignore=shutil.ignore_patterns('.git'))
+for f in [x for x in opt.get('add', '').split(',') if x]:   # add=<file.ini>[,..]: include files main.ini does not include yet
+    open('%s/store/%s/main.ini' % (W, group), 'a').write(chr(10) + 'include = %s' % f + chr(10))
 if subprocess.run(['pgrep', '-x', 'llama-server'], capture_output=True).stdout.strip():
     sys.exit('a llama-server is running')
 if group == 'SINGLEGPU':
