@@ -816,6 +816,90 @@ void ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * sca
         (const float *) src->data, (float *) unary_node->data, scale, bias, k, q8);
 }
 
+// scaled = scale*x + bias over [n_all, T]; dst = silu(scaled rows [off, off + n_lo)) over [n_lo, T] (qwen4exp hc_mix:
+// one mat-vec gives the low-rank rows and the inject rows, only the first go through SiLU). One thread per dst
+// element; the first n_all - n_lo threads of a token also write a row outside the view. q8: the q8_1 copy of dst.
+static __global__ void scale_view_silu_kernel(const float * x, float * scaled, float * dst, const float scale, const float bias,
+        const int64_t n_all, const int64_t n_lo, const int64_t off, const int64_t k, const ggml_cuda_q8_1_out q8) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const int64_t t = i / n_lo;
+    const int64_t r = i % n_lo;
+
+    const float s = scale * x[t*n_all + off + r] + bias;
+    scaled[t*n_all + off + r] = s;
+
+    if (r < n_all - n_lo) {
+        const int64_t e = r < off ? r : r + n_lo;
+        scaled[t*n_all + e] = scale * x[t*n_all + e] + bias;
+    }
+
+    const float v = op_silu(s);
+    dst[i] = v;
+
+    if (q8.ptr) {
+        ggml_cuda_quantize_q8_1_warp32(v, ggml_cuda_q8_1_out_block(q8, i), i % QK8_1);
+    }
+}
+
+void ggml_cuda_op_scale_view_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, const ggml_tensor * view_node, ggml_tensor * unary_node) {
+    const ggml_tensor * src = scale_node->src[0];
+
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 && unary_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(scale_node) && ggml_is_contiguous(unary_node));
+    GGML_ASSERT(ggml_get_unary_op(unary_node) == GGML_UNARY_OP_SILU);
+
+    const int64_t n_all = scale_node->ne[0];
+    const int64_t n_lo  = view_node->ne[0];
+    const int64_t off   = view_node->view_offs / sizeof(float);
+    const int64_t k     = ggml_nelements(unary_node);
+    const float   scale = ggml_get_op_params_f32(scale_node, 0);
+    const float   bias  = ggml_get_op_params_f32(scale_node, 1);
+
+    GGML_ASSERT(off + n_lo <= n_all && n_all - n_lo <= n_lo);
+
+    const ggml_cuda_q8_1_out q8 = n_lo % QK8_1 == 0 ? ggml_cuda_q8_1_for_consumers(ctx, unary_node) : ggml_cuda_q8_1_out{};
+
+    const int64_t num_blocks = (k + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(scale_view_silu_kernel, launch_params,
+        (const float *) src->data, (float *) scale_node->data, (float *) unary_node->data, scale, bias, n_all, n_lo, off, k, q8);
+}
+
+// dst = a + b*sigmoid(g[t]) over [n, T], g one value per token (qwen4exp shared expert gate)
+static __global__ void sigmoid_mul_add_kernel(const float * a, const float * b, const float * g, float * dst,
+        const int64_t n, const int64_t sg, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const float m = b[i] * op_sigmoid(g[(i / n)*sg]);
+    dst[i] = a[i] + m;
+}
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst) {
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(dst));
+    GGML_ASSERT(gate->ne[0] == 1 && gate->nb[1] % sizeof(float) == 0);
+
+    const int64_t k = ggml_nelements(dst);
+    const int64_t num_blocks = (k + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(sigmoid_mul_add_kernel, launch_params,
+        (const float *) a->data, (const float *) b->data, (const float *) gate->data, (float *) dst->data,
+        dst->ne[0], (int64_t) (gate->nb[1] / sizeof(float)), k);
+}
+
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
