@@ -4,6 +4,8 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <cinttypes>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -659,8 +661,22 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    // Qwen4 (MTP block in the model file): one RMS over the whole hc*n_embd residual, as in the reference MTP.
+    // Qwen3.8 Flash-Next (an MTP file of its own, head borrowed from the target): RMS per hc stream, the full-width
+    // norm accepts fewer drafts there (3.21 -> 3.08 tok/step, same text). LLAMA_QWEN4EXP_MTP_HNORM=full|stream forces one.
+    static const int hnorm_mode = [] {
+        const char * env = getenv("LLAMA_QWEN4EXP_MTP_HNORM");
+        return env == nullptr ? 0 : strcmp(env, "full") == 0 ? 1 : strcmp(env, "stream") == 0 ? 2 : 0;
+    }();
+    const bool hnorm_per_stream = hnorm_mode == 2 || (hnorm_mode == 0 && (model.tok_embd == nullptr || model.output == nullptr));
+    ggml_tensor * h_norm = nullptr;
+    if (hnorm_per_stream) {
+        h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens),
+                ggml_reshape_2d(ctx0, layer.nextn.hnorm, n_embd, hc), nullptr, LLM_NORM_RMS, il);
+    } else {
+        h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    }
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
