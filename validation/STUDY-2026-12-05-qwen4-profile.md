@@ -107,3 +107,27 @@ rungs added on the normal line.
 
 Vision checked on :XL:VISION: the mtmd test image (a New York Times clipping) is described correctly, second request
 reuses the prompt cache (cache_n 340 of 344). Multi-slot rungs were probed with one request, not all slots at once.
+
+## 2026-12-08: upstream fixes of 2026-12-05..08 (release v33)
+
+Cherry-picked (clean): d9fdc03b8 qwen3-coder parser empty string parameter (upstream issue #33752: a single-newline
+empty value swallowed the next parameter), 66f43d51f named tool_choice, 0a069810e MTP hidden norm over the full width,
+a105b1924 MTP eh_proj one matmul, b40e0def7 aborted slot prompt, 4f4b5b261 in-place op backend, c59af87cb concat in one
+launch, 8e821c729 HIP prefix sum, d293b7dad oversized batch error, 6606b17dd oneOf / anyOf, ad10e73c0 + b3dceabe7 jinja,
+8b8de44c2 + 56354d960 media marker. Not taken: d27064223 (conflict in mmid.cu), a8fd0643e (ours does it), 866dc60a3.
+
+Fork change: the full-width MTP norm lowers Flash-Next's acceptance (same text, 3.24 -> 3.08 tok/step, 97.7 -> 93.5 t/s),
+so it applies only when the MTP block is in the model file (Qwen4); a separate MTP file (Flash-Next) keeps the
+per-stream norm. `LLAMA_QWEN4EXP_MTP_HNORM=full|stream` forces one.
+
+Tests: test-chat, test-jinja, test-json-schema, test-chat-peg-parser, test-backend-sched pass; test-backend-ops 23,189 OK
+(known MUL_MAT f16 failure); test-llama-archs 602 / 602.
+
+Qwen4 draft depth after the fix (m1 basket, both passes, p_min 0): depth 2 still wins, presets unchanged.
+
+| depth | single :XL:SHQ | dual :HQ:XXL |
+|---|---|---|
+| 2 | 73.5 t/s, 2.20 tok/step | 90.2 t/s, 2.01 |
+| 3 | 68.7, 2.36 | 85.3, 2.11 |
+| 4 | 60.8, 2.35 | 78.5, 2.12 |
+| 6 | 48.3, 2.40 | 62.6, 2.11 |
