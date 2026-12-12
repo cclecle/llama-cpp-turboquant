@@ -131,3 +131,31 @@ Qwen4 draft depth after the fix (m1 basket, both passes, p_min 0): depth 2 still
 | 3 | 68.7, 2.36 | 85.3, 2.11 |
 | 4 | 60.8, 2.35 | 78.5, 2.12 |
 | 6 | 48.3, 2.40 | 62.6, 2.11 |
+
+## 2026-12-12: Qwen4 MTP weights of 2026-12-07 and release v34
+
+Qwen published new MTP weights (unsloth discussion #66). Both shard-1 files patched in place with unsloth's graft_mtp.py
+(validation/v31-scripts/graft_mtp.py, run from /mnt/cache/bench/hfvenv); sha256 after = the current release:
+Q6_K 7a514ffe...4d550a, Q8_K_XL 30782cc4...011ee8.
+
+Draft depth on the new weights (m1 basket, both passes, p_min 0, release v33): depth 2 kept.
+
+| depth | single :XL:SHQ | dual :HQ:XXL |
+|---|---|---|
+| 2 | 76.8 t/s, 2.26 tok/step (old weights 73.5) | 93.7, 2.07 (90.2) |
+| 3 | 75.7, 2.55 | 93.8, 2.32 |
+| 4 | 75.4, 2.86 (code 90.3 vs 83.5 at depth 2, general 64.7 vs 71.1) | 88.6, 2.40 |
+| 5 | 67.7, 3.02 | 81.1, 2.58 |
+| 6 | 65.7, 3.17 | 73.8, 2.51 |
+
+v34 = v33 + 8 upstream commits (clean): 666841044 argmax all-neg-inf, 882eca0e0 checkpoint thinning, 218c576c8 fused
+QKV in qwen4exp, 5feeada59 rms_norm_mul_rope reuse, 648018d44 int warp_reduce_sum, 6a7b0a01d + 3797e3cf1 jinja,
+0a78c1a33 /models/unload?wait=1. Tests: unit tests pass, test-backend-ops 23,192 OK (known failure), archs 602 / 602
+on the rerun (mistral4 on Meta 1.05e-04 once).
+
+Checkpoint thinning (c1-ckpt.py, Qwen4 single :XL:SHQ, 14 turns, ~10.4k tokens): forward turns identical (only the new
+tokens processed); checkpoints held 11 -> 5 of 24; going back to turn 3 reprocesses 2,565 tokens instead of 80 (1.4 s
+instead of 0.4 s), back to turn 7 / 13 unchanged (3,198 / 4,749 on both builds).
+
+Upstream at e3473aa5c also has the row-list QSA attention (d521ac526), the GDN conv-state / prologue fusions (4f9c6e7bf,
+98c7da373), hc weight fusion (e4a2ac751), BF16 hc ops (279ba5e94): all conflict with our versions -> second upstream hop.
