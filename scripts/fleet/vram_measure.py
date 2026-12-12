@@ -27,7 +27,12 @@
 # PROFILE: a rung name, a glob ('Qwen3.8-27B:*'), optionally prefixed by its group ('SINGLEGPU/gemma-4-12B:XS');
 # --all: every rung. --dry-run: list what would be measured. --commit: commit the .ini files it wrote (only those) in
 # the config repo.
-import argparse, base64, datetime, fnmatch, glob, json, os, queue, re, subprocess, sys, threading, time
+#
+# STOP (SIGTERM or SIGINT: the STOP button of the profile pages, through apply_pending.py, or Ctrl-C): no new rung is
+# started, the rung(s) being measured are abandoned (their model is unloaded, nothing is written for them), the rungs
+# already done are committed as usual and the units are put back as they were. The run then prints
+# "remaining: GROUP/name ..." (the rungs not done, for RESUME) and exits with STOPPED (3).
+import argparse, base64, datetime, fnmatch, glob, json, os, queue, re, signal, subprocess, sys, threading, time
 import urllib.error, urllib.request
 
 CONFIG = '/opt/llamacpp-config'
@@ -43,6 +48,9 @@ LOAD_TIMEOUT = 900      # seconds for a rung to load
 MIB = 1048576
 write_lock = threading.Lock()
 print_lock = threading.Lock()
+STOP = threading.Event()   # set by the stop signal: no new rung, the current one abandoned
+STOPPED = 3                # exit status of a run that was stopped
+_busy_ports = set()        # the routers of the group being measured (the stop unloads what they hold)
 
 
 def log(*a):
@@ -249,7 +257,7 @@ def measure(unit, port, cards, name):
         res['error'] = f'load HTTP {code}'
         return res
     m = {}
-    while time.time() - t0 < LOAD_TIMEOUT:
+    while time.time() - t0 < LOAD_TIMEOUT and not STOP.is_set():
         m = models(port).get(name, {})
         if status(m) in ('loaded', 'failed') or (status(m) == 'unloaded' and time.time() - t0 > 5):
             break
@@ -392,15 +400,49 @@ def restore_units(before):
             subprocess.run(['systemctl', 'start', u])
 
 
+# ---------------------------------------------------------------- stop
+def request_stop(signum=None, frame=None):
+    """The stop signal: no new rung, and whatever the routers of the current group hold is unloaded so the rung being
+    measured fails at once instead of running to its end (its result is thrown away, see the workers)."""
+    if STOP.is_set():
+        return
+    STOP.set()
+    log('STOP requested: no new rung; the rung(s) in progress are abandoned, the finished ones are kept')
+    for port in list(_busy_ports):
+        for name, m in models(port).items():
+            if status(m) in ('loaded', 'loading', 'sleeping'):
+                http(f'http://127.0.0.1:{port}/models/unload', {'model': name}, timeout=30)
+
+
+def install_stop_handler():
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+
+
+def remaining(todo, done):
+    """GROUP/name of every rung of the run not in done (a set of (group, name)), in the run's order."""
+    return [f'{g}/{n}' for g, n, _ in todo if (g, n) not in done]
+
+
+def report_stop(todo, done):
+    """After a stopped run: the line apply_pending.py reads (RESUME runs exactly these)."""
+    left = remaining(todo, done)
+    print(f'stopped: {len(todo) - len(left)} of {len(todo)} rung(s) done, {len(left)} not done')
+    print('remaining: ' + ' '.join(left))
+
+
 # ---------------------------------------------------------------- one group: its services pull rungs from one queue
 def worker(unit, port, cards, q, ctx):
-    while True:
+    while not STOP.is_set():
         try:
             _, name, f, served = q.get_nowait()
         except queue.Empty:
             return
         log(f'{unit}: measuring {name}')
         res = measure(unit, port, cards, served)
+        if STOP.is_set():                     # abandoned half way: its numbers mean nothing, nothing is written
+            log(f'{unit}: {name}: abandoned (stop)')
+            return
         line = header(res, cards, time.strftime('%Y-%m-%d %H:%M'), ctx['build'])   # server clock, to the minute
         write_header(f, name, line)
         ctx['results'].append((ctx['group'], name, line))
@@ -408,7 +450,9 @@ def worker(unit, port, cards, q, ctx):
             + (f' ({res["load_s"]} s to load, {res.get("prompt_tokens")} prompt tokens)' if res.get('load_s') else ''))
 
 
-def run_group(group, services, items, date, results, work=None, config=None):
+def run_group(group, services, items, date, results, work=None, config=None, skipped=None):
+    if STOP.is_set():
+        return
     set_units([s[0] for s in services])
     # the router may change a name's case ([Qwen3.6-40B:Code] is served as Qwen3.6-40B:CODE): match without case
     known = {k.lower(): k for k in models(services[0][1])}
@@ -418,12 +462,18 @@ def run_group(group, services, items, date, results, work=None, config=None):
             q.put((*t, known[t[1].lower()]))
         else:
             log(f'{group}/{t[1]}: not in the router presets (does main.ini include {os.path.basename(t[2])}?)')
-    ctx = {'group': group, 'date': date, 'build': build_of(services[0][0]), 'results': results, 'config': config}
+    ctx = {'group': group, 'date': date, 'build': build_of(services[0][0]), 'results': results, 'config': config,
+           'skipped': skipped if skipped is not None else []}
+    _busy_ports.update(s[1] for s in services)
     ths = [threading.Thread(target=work or worker, args=(*s, q, ctx)) for s in services]
-    for t in ths:
-        t.start()
-    for t in ths:
-        t.join()
+    try:
+        for t in ths:
+            t.start()
+        for t in ths:
+            while t.is_alive():         # a timed join, so the stop signal is handled at once
+                t.join(0.5)
+    finally:
+        _busy_ports.difference_update(s[1] for s in services)
 
 
 # ---------------------------------------------------------------- main
@@ -451,13 +501,14 @@ def main():
     if active('llamacpp-ha') and not o.force:
         sys.exit('llamacpp-ha is active: stop it first (live traffic would skew the numbers) or pass --force')
 
+    install_stop_handler()
     before = {u: active(u) for u in ALL_UNITS}
     date = datetime.date.today().isoformat()
     results = []
     try:
         for group, services in SERVICES.items():
             items = [t for t in todo if t[0] == group]
-            if items:
+            if items and not STOP.is_set():
                 run_group(group, services, items, date, results)
     finally:
         restore_units(before)
@@ -468,6 +519,9 @@ def main():
         print(f'  {g}/{n}: {l}')
     if o.commit and results:
         commit(o.config, todo, results, failed, date)
+    if STOP.is_set():
+        report_stop(todo, {(g, n) for g, n, _ in results})
+        sys.exit(STOPPED)
 
 
 def commit(config, todo, results, failed, date):

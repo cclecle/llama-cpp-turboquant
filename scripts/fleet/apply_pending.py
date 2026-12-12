@@ -10,6 +10,11 @@
 #           bench:rung:GROUP/name | bench:file:GROUP/file.ini | bench:all   BENCH: no edit is applied, the rung / every
 #                                  rung of the file / of all files is benchmarked (bench_run.py: pp / tg speed) with the
 #                                  global settings of <store>/settings.json (prompt % of the slot, image, parallel)
+#           bench:job:<id> | update:job:<id>   RESUME: the rungs a STOPPED job did not do, benchmarked with the settings
+#                                  that job used / measured again
+# STOP (the STOP button: profiles-apply stop <id> sends SIGTERM to this process): the tool running (vram_measure.py /
+# bench_run.py) is told to stop - the rung(s) in progress are abandoned, the finished ones committed, the GPU units put
+# back - and the job ends "stopped" with "remaining" = the rungs not done, which RESUME runs later.
 # Runs as root (started by /usr/local/sbin/profiles-apply through sudo + systemd-run), so it trusts nothing the web
 # page sent: the scope, the keys and the values are validated again here.
 #
@@ -26,7 +31,7 @@
 #      then DUALGPU rungs one at a time; --commit); a rung that does not load stays as typed, FAILED;
 #   6. the applied edits are removed from edits.json (each only if it is still the one that was applied), logged in
 #      edits.log and archived in <store>/applied-edits-web.jsonl.
-import argparse, fcntl, glob, json, os, re, subprocess, sys, time
+import argparse, fcntl, glob, json, os, re, signal, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -38,7 +43,18 @@ EDITABLE = {
     'spec-draft-cpu-kv-cells': ('', 'on'), 'b': 'num', 'ub': 'num', 'temp': 'decimal', 'spec-type': 'text',
 }
 BUSY = 75
-SCOPE = re.compile(r'((update|bench):)?(file:(SINGLEGPU|DUALGPU)/[A-Za-z0-9._-]+\.ini|all)|(bench:)?rung:(SINGLEGPU|DUALGPU)/[A-Za-z0-9._:-]+')
+SCOPE = re.compile(r'((update|bench):)?(file:(SINGLEGPU|DUALGPU)/[A-Za-z0-9._-]+\.ini|all)|(bench:)?rung:(SINGLEGPU|DUALGPU)/[A-Za-z0-9._:-]+'
+                   r'|(update|bench):job:[0-9a-f]{16}')
+STOPPED = 3              # the exit status of vram_measure.py / bench_run.py when they were stopped
+_stop = {'requested': False, 'child': None}
+
+
+def request_stop(signum=None, frame=None):
+    """SIGTERM (the STOP button): pass it on to the tool running, if any; the job checks the flag between steps."""
+    _stop['requested'] = True
+    child = _stop['child']
+    if child is not None and child.poll() is None:
+        child.send_signal(signal.SIGTERM)
 SETTINGS_DEFAULT = {'pct': 25, 'image': True, 'parallel': True, 'slots': 0, 'gen': 256}
 GENS = (256, 512, 1024, 2048, 4096, 8192, 16384)
 
@@ -81,6 +97,57 @@ class Job:
     def end(self, state, message):
         self.d.update(state=state, message=message, finished=time.strftime('%Y-%m-%d %H:%M:%S'))
         self.write()
+
+    def stopped(self, mode, total, remaining, done_word):
+        """The job was stopped: what RESUME needs (the rungs not done, the mode, the settings already in the status)."""
+        self.d.update(resume_mode=mode, remaining=remaining)
+        self.end('stopped', f'stopped: {total - len(remaining)} of {total} rung(s) {done_word}, {len(remaining)} left '
+                            f'(RESUME runs them)')
+
+
+def run_tool(a, job, tool, extra, rungs):
+    """Run vram_measure.py / bench_run.py on the rungs, its output into the job log.
+    -> (exit status, last line, failed count, remaining rungs or None when the run was not stopped)."""
+    if _stop['requested']:
+        return STOPPED, 'stopped before the run started', 0, list(rungs)
+    env = dict(os.environ, PROFILES_JOB_LOCK_HELD='1')
+    proc = subprocess.Popen([sys.executable, os.path.join(HERE, tool), '--config', a.config, '--commit', *extra, *rungs],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    _stop['child'] = proc
+    if _stop['requested']:              # the stop came while the tool was starting
+        proc.send_signal(signal.SIGTERM)
+    last, failed, left = '', 0, None
+    try:
+        for line in proc.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            last = line
+            job.step('stopping' if _stop['requested'] else 'measuring', line[:200])
+            m = re.match(r'^\d+ rung\(s\) (measured|benchmarked), (\d+) failed', line)
+            failed = int(m.group(2)) if m else failed
+            if line.startswith('remaining:'):
+                left = line[len('remaining:'):].split()
+        rc = proc.wait()
+    finally:
+        _stop['child'] = None
+    if rc == STOPPED and left is None:
+        left = list(rungs)
+    return rc, last, failed, left if rc == STOPPED else None
+
+
+def resume_rungs(a, jid):
+    """The rungs a stopped job left (those still in the presets) and that job's status."""
+    old = {}
+    try:
+        with open(os.path.join(a.store, 'jobs', f'{jid}.json')) as f:
+            old = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if old.get('state') != 'stopped' or not isinstance(old.get('remaining'), list):
+        raise ValueError(f'job {jid} is not a stopped job with rungs left')
+    present = set(rungs_in_scope(a.config, 'all'))
+    return [r for r in old['remaining'] if isinstance(r, str) and r in present], old
 
 
 def git(config, *args):
@@ -175,8 +242,20 @@ def settings(store):
 
 def measure_scope(a, job, mode, scope):
     """UPDATE ALL (mode 'update', vram_measure.py) / BENCH (mode 'bench', bench_run.py): run the tool on every rung of the
-    scope (no edit applied), commit the refreshed headers (the tool does)."""
-    rungs = rungs_in_scope(a.config, scope)
+    scope (no edit applied), commit the refreshed headers (the tool does). scope "job:<id>" = RESUME of that stopped job."""
+    old = None
+    if scope.startswith('job:'):
+        try:
+            rungs, old = resume_rungs(a, scope[4:])
+        except ValueError as e:
+            job.end('failed', str(e))
+            return 1
+        job.d['resume_of'] = scope[4:]
+        if not rungs:
+            job.end('failed', 'nothing left to resume (the rungs it left are not in the presets any more)')
+            return 1
+    else:
+        rungs = rungs_in_scope(a.config, scope)
     if not rungs:
         job.end('failed', 'no rung in this scope')
         return 1
@@ -186,7 +265,9 @@ def measure_scope(a, job, mode, scope):
         git(a.config, 'commit', '-q', '-m', f'snapshot before {"benchmarking" if mode == "bench" else "updating the measurements of"} {scope} (profiles.php)')
     tool, extra, done = 'vram_measure.py', [], 'measured'
     if mode == 'bench':
-        st = settings(a.store)
+        # RESUME benchmarks with the settings of the run it continues, so the numbers compare
+        st = dict(old['settings']) if old and isinstance(old.get('settings'), dict) else settings(a.store)
+        job.d['settings'] = st
         tool, done = 'bench_run.py', 'benchmarked'
         extra = ['--pct', str(st['pct']), '--image', str(int(st['image'])), '--parallel', str(int(st['parallel'])),
                  '--slots', str(st['slots']), '--gen', str(st['gen'])]
@@ -197,18 +278,11 @@ def measure_scope(a, job, mode, scope):
     if a.no_measure:
         job.end('done', f'would run {tool} on {len(rungs)} rung(s) {" ".join(extra)}')
         return 0
-    env = dict(os.environ, PROFILES_JOB_LOCK_HELD='1')
-    proc = subprocess.Popen([sys.executable, os.path.join(HERE, tool), '--config', a.config, '--commit', *extra, *rungs],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    last, failed = '', 0
-    for line in proc.stdout:
-        line = line.rstrip()
-        if line:
-            last = line
-            job.step('measuring', line[:200])
-            m = re.match(r'^\d+ rung\(s\) (measured|benchmarked), (\d+) failed', line)
-            failed = int(m.group(2)) if m else failed
-    if proc.wait() != 0:
+    rc, last, failed, left = run_tool(a, job, tool, extra, rungs)
+    if left is not None:
+        job.stopped(mode, len(rungs), left, done)
+        return 0
+    if rc != 0:
         job.end('failed', f'{tool} failed: ' + last[:200])
         return 1
     job.end('done', f'{done} {len(rungs)} rung(s){" again" if mode == "update" else ""} ({failed} failed to load or answer)')
@@ -227,6 +301,7 @@ def main():
         print('bad arguments')
         return 2
     job = Job(a.store, a.jid, a.scope)
+    signal.signal(signal.SIGTERM, request_stop)
     lock = open(os.path.join(a.store, 'job.lock'), 'a+')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -304,21 +379,11 @@ def main():
         git(a.config, 'commit', '-q', '-m', f'apply {len(applied)} pending edit(s) (profiles.php, {a.scope}): ' +
             '; '.join(summaries)[:1500])
 
-        failed = 0
+        failed, left = 0, None
         if not a.no_measure:
             job.step('measuring', f'vram_measure.py: {len(applied)} rung(s), SINGLEGPU two at a time (one per card)')
-            env = dict(os.environ, PROFILES_JOB_LOCK_HELD='1')
-            proc = subprocess.Popen([sys.executable, os.path.join(HERE, 'vram_measure.py'), '--config', a.config, '--commit',
-                                     *sorted(applied)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-            last = ''
-            for line in proc.stdout:
-                line = line.rstrip()
-                if line:
-                    last = line
-                    job.step('measuring', line[:200])
-                    if re.match(r'^\d+ rung\(s\) measured, (\d+) failed', line):
-                        failed = int(re.match(r'^\d+ rung\(s\) measured, (\d+) failed', line).group(1))
-            if proc.wait() != 0:
+            rc, last, failed, left = run_tool(a, job, 'vram_measure.py', [], sorted(applied))
+            if left is None and rc != 0:
                 raise RuntimeError('vram_measure.py failed: ' + last[:200])
 
         # the edits are done: remove each one that is still the one applied (the user may have saved another meanwhile)
@@ -337,6 +402,9 @@ def main():
             for rung, (entry, values) in applied.items():
                 f.write(json.dumps({'at': stamp, 'key': 'rung:' + rung, 'applied': values}) + '\n')
                 arch.write(json.dumps({'at': stamp, 'key': 'rung:' + rung, 'entry': entry, 'applied': values}) + '\n')
+        if left is not None:            # stopped while measuring: the edits ARE applied; RESUME measures the rest
+            job.stopped('update', len(applied), left, 'measured')
+            return 0
         msg = f'applied {len(applied)} rung(s), skipped {len(skipped)}'
         if not a.no_measure:
             msg += f', measured ({failed} failed to load or answer)'

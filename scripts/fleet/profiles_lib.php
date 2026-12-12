@@ -656,6 +656,8 @@ h2::after { content: ""; display: block; height: 1px; margin-top: 6px; backgroun
 #job-banner { display: none; margin: 0 -20px; padding: 8px 20px; background: var(--warn); color: var(--warn-ink); border-top: 1px solid var(--line); white-space: pre-wrap; }
 #job-banner.failed { background: var(--bad); color: var(--bad-ink); }
 #job-banner.done { background: #d8f0d0; color: #1c5a1c; }
+#job-banner.stopped { background: var(--hover); color: var(--ink); }
+#job-banner .job-act { float: right; margin: 0 0 4px 8px; }
 
 /* one card per preset file */
 .card { margin: 0 0 20px; overflow: hidden; background: var(--card); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }

@@ -7,7 +7,11 @@
 //        "bench:rung:GROUP/name" | "bench:file:GROUP/file.ini" | "bench:all" benchmarks the speed (pp / tg) of the rung /
 //        the rungs of the file / all rungs (bench_run.py), with the bench settings sent along ({"key": ..., "settings":
 //        {"pct": 25, "image": true, "parallel": true}}, saved first: the job reads them from settings.json)
-//   GET  ?id=<job id>                the job's status {state: running|done|failed, step, log, message, ...}
+//        "bench:job:<id>" | "update:job:<id>" RESUMES a stopped job: the rungs it left, with the settings it ran with
+//   POST {"stop": <job id>}  the STOP button: asks the running job to stop (as root through profiles-apply stop <id>); the
+//        tool abandons the rung(s) in progress, commits the finished ones, puts the GPU units back; the job then ends
+//        "stopped" with "remaining" = the rungs not done
+//   GET  ?id=<job id>                the job's status {state: running|done|failed|stopped, step, log, message, ...}
 //        (state "pending" until the job has written its first status)
 //   GET                               the latest job and whether one is running (the page polls this on load)
 // The comment of a rung is never touched. Deployed to /var/www/html with profiles_lib.php.
@@ -29,16 +33,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 }
 
 $in = json_decode(file_get_contents('php://input') ?: '', true);
+if (is_array($in) && isset($in['stop'])) {          // STOP
+    $id = (string) $in['stop'];
+    $job = readJob($id);
+    if (($job['state'] ?? '') !== 'running' || !jobRunning()) {
+        reply(409, ['ok' => false, 'error' => 'this job is not running']);
+        return;
+    }
+    exec('sudo -n /usr/local/sbin/profiles-apply stop ' . escapeshellarg($id) . ' 2>&1', $out, $rc);
+    if ($rc !== 0) {
+        reply(500, ['ok' => false, 'error' => 'could not stop the job: ' . implode(' ', $out)]);
+    } else {
+        reply(200, ['ok' => true, 'id' => $id]);
+    }
+    return;
+}
 $key = is_array($in) ? (string) ($in['key'] ?? '') : '';
 $update = str_starts_with($key, 'update:');          // UPDATE ALL: measure again, no edit applied
 $bench = str_starts_with($key, 'bench:');            // BENCH: pp / tg speed, no edit applied
 $scope = $update ? substr($key, 7) : ($bench ? substr($key, 6) : $key);
-$settings = $bench && isset($in['settings']) ? checkedSettings($in['settings']) : null;
-if (!scopeKnown($scope) || ($update && str_starts_with($scope, 'rung:'))) {
+// RESUME: "job:<id>" of a stopped job that has rungs left, in the job's own mode (its settings, not the page's)
+$resume = ($update || $bench) && preg_match('/^job:([0-9a-f]{16})$/', $scope, $rm) === 1;
+$old = $resume ? readJob($rm[1]) : [];
+$settings = $bench && !$resume && isset($in['settings']) ? checkedSettings($in['settings']) : null;
+if ($resume && (($old['state'] ?? '') !== 'stopped' || empty($old['remaining'])
+        || ($old['resume_mode'] ?? '') !== ($bench ? 'bench' : 'update'))) {
+    reply(400, ['ok' => false, 'error' => 'nothing to resume: that job was not stopped, or it has no rung left']);
+} elseif (!$resume && (!scopeKnown($scope) || ($update && str_starts_with($scope, 'rung:')))) {
     reply(400, ['ok' => false, 'error' => "unknown scope: $key"]);
-} elseif ($bench && isset($in['settings']) && $settings === null) {
+} elseif ($bench && !$resume && isset($in['settings']) && $settings === null) {
     reply(400, ['ok' => false, 'error' => 'bad bench settings']);
-} elseif (!$update && !$bench && pendingInScope($scope) === []) {
+} elseif (!$resume && !$update && !$bench && pendingInScope($scope) === []) {
     reply(400, ['ok' => false, 'error' => 'no pending edit in this scope']);
 } elseif (jobRunning()) {
     reply(409, ['ok' => false, 'error' => 'another job is running']);

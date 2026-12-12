@@ -9,7 +9,10 @@
 //    button.bench-btn is disabled, and the tables refresh themselves (refreshTables) so each rung's result shows up
 //    as soon as it is measured, not when the whole campaign is done;
 //  - the BENCH buttons (button.bench-btn, data-key = "bench:rung:G/name" | "bench:file:G/file.ini" | "bench:all",
-//    data-summary = what the confirmation says is benchmarked).
+//    data-summary = what the confirmation says is benchmarked);
+//  - STOP (in the banner while a job of the page runs): the rung(s) in progress are abandoned, the finished ones kept
+//    and committed, the GPU services put back; the job ends "stopped" with the rungs it did not do, and the banner then
+//    offers RESUME (those rungs again, with the settings of the stopped run) until another job runs.
 
 async function post(url, body) {
     const res = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
@@ -67,11 +70,63 @@ function setJobButtons(disabled) {
         b.disabled = disabled || b.dataset.summary === '';
     }
 }
-function showJob(job, cls) {
+function showJob(job, cls, actions) {
     banner.style.display = 'block';
     banner.className = cls || '';
-    banner.textContent = (job.rung ? job.rung + ': ' : '') + (job.message || job.step || job.state || '') +
+    const text = document.createElement('span');
+    text.textContent = (job.rung ? job.rung + ': ' : '') + (job.message || job.step || job.state || '') +
         (job.log && job.log.length ? '\n' + job.log.slice(-3).join('\n') : '');
+    banner.replaceChildren(...(actions || []), text);
+}
+
+function actionButton(label, onClick, disabled) {
+    const b = document.createElement('button');
+    b.className = 'job-act';
+    b.textContent = label;
+    b.disabled = !!disabled;
+    b.addEventListener('click', onClick);
+    return b;
+}
+
+// STOP: the job winds down by itself (the tool abandons the rung(s) in progress); the banner keeps following it
+let stopAsked = '';
+function stopButton(job) {
+    if (stopAsked === job.id || job.step === 'stopping') {
+        return actionButton('STOPPING...', () => {}, true);
+    }
+    return actionButton('STOP', async () => {
+        if (!confirm('Stop this job?\n\nThe rung(s) being measured now are abandoned (nothing is written for them); ' +
+            'every rung already done is kept and committed; the GPU services are put back as they were before the job.' +
+            '\n\nRESUME then runs the rungs left, with the same settings.')) {
+            return;
+        }
+        try {
+            await post('profiles_apply.php', {stop: job.id});
+            stopAsked = job.id;
+        } catch (err) {
+            alert('Not stopped: ' + err.message);
+        }
+    });
+}
+
+// RESUME: the rungs a stopped job left, in its own mode and with its own settings
+function resumeButton(job) {
+    const n = job.remaining.length;
+    return actionButton('RESUME (' + n + ' rung' + (n === 1 ? '' : 's') + ' left)', async () => {
+        const st = job.settings ? '\n\nwith the settings of the stopped run: prompt ' + job.settings.pct +
+            '% of the slot, up to ' + job.settings.gen + ' tokens, image ' + (job.settings.image ? 'yes' : 'no') +
+            ', parallel ' + (job.settings.parallel ? 'yes' : 'no') : '';
+        if (!confirm((job.resume_mode === 'bench' ? 'Benchmark' : 'Measure') + ' the ' + n + ' rung(s) the stopped job ' +
+            'did not do?' + st + '\n\n' + job.remaining.slice(0, 12).join('\n') + (n > 12 ? '\n...' : ''))) {
+            return;
+        }
+        try {
+            const out = await post('profiles_apply.php', {key: job.resume_mode + ':job:' + job.id});
+            followJob(out.id);
+        } catch (err) {
+            alert('Not started: ' + err.message);
+        }
+    });
 }
 
 // While a job runs the tables follow it. Every probe and benchmark writes a rung's result into its .ini as soon as that
@@ -121,7 +176,7 @@ async function followJob(id) {
         const res = await fetch('profiles_apply.php' + (id ? '?id=' + id : ''));
         const out = await res.json();
         const job = out.job || {};
-        const finished = job.state === 'done' || job.state === 'failed';
+        const finished = job.state === 'done' || job.state === 'failed' || job.state === 'stopped';
         // a status stuck on "running" while nobody holds the lock: the job died
         dead = id && !out.running && job.state === 'running' ? dead + 1 : 0;
         if (id ? finished || dead >= 4 : !out.running) {
@@ -137,7 +192,8 @@ async function followJob(id) {
         if (!id && finished) {
             showJob({step: 'a measurement run started outside this page is in progress'});
         } else {
-            showJob(job.state === 'pending' ? {step: 'starting...'} : job);
+            showJob(job.state === 'pending' ? {step: 'starting...'} : job, '',
+                job.state === 'running' && job.id ? [stopButton(job)] : []);
         }
         const sig = JSON.stringify([job.step, job.log]);
         if (sig !== seen || Date.now() - lastRefresh > 10000) {
@@ -157,6 +213,8 @@ async function followJob(id) {
         const out = await (await fetch('profiles_apply.php')).json();
         if (out.running) {
             followJob(out.job && out.job.state === 'running' ? out.job.id : '');
+        } else if (out.job && out.job.state === 'stopped' && Array.isArray(out.job.remaining) && out.job.remaining.length) {
+            showJob(out.job, 'stopped', [resumeButton(out.job)]);
         }
     } catch (err) {
         showJob({step: 'could not read the job status: ' + err.message}, 'failed');

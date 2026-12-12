@@ -25,6 +25,8 @@
 # time (llamacpp-0 / -1) then DUALGPU rungs one at a time (llamacpp-both): exactly as vram_measure.py (it is imported).
 # Embedding and reranker rungs are skipped (no chat). --image / --parallel take 1 or 0; --slots N (0 = every slot) caps
 # the number of requests sent at once; --gen N (256 .. 16384, doubling) is the most tokens each request may generate.
+# STOP (SIGTERM / SIGINT) as vram_measure.py: the rung(s) in progress are abandoned, the finished ones are committed,
+# "remaining: GROUP/name ..." lists the rungs not done (a skipped embedding / reranker rung counts as done), exit 3.
 import argparse, base64, json, os, queue, re, struct, subprocess, sys, threading, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -180,7 +182,7 @@ def bench_rung(unit, port, cards, name, group, rung, preset, cfg):
         peak = sampler.stop()
         return {'bench': {'error': f'load HTTP {code}'}, 'vram': {'load': None, 'peak': peak, 'error': f'load HTTP {code}'}}
     m = {}
-    while time.time() - t0 < vm.LOAD_TIMEOUT:
+    while time.time() - t0 < vm.LOAD_TIMEOUT and not vm.STOP.is_set():
         m = vm.models(port).get(name, {})
         if vm.status(m) in ('loaded', 'failed') or (vm.status(m) == 'unloaded' and time.time() - t0 > 5):
             break
@@ -223,16 +225,20 @@ def header(res, stamp, build, cfg):
 # ---------------------------------------------------------------- the services pull rungs from one queue
 def worker(unit, port, cards, q, ctx):
     preset = Preset(ctx['config'])
-    while True:
+    while not vm.STOP.is_set():
         try:
             _, name, f, served = q.get_nowait()
         except queue.Empty:
             return
         vm.log(f'{unit}: benchmarking {name}')
         out = bench_rung(unit, port, cards, served, ctx['group'], name, preset, SETTINGS)
+        if vm.STOP.is_set():                  # abandoned half way: nothing is written for it
+            vm.log(f'{unit}: {name}: abandoned (stop)')
+            return
         res = out['bench']
         if 'skip' in res:
             vm.log(f'{unit}: {name}: skipped ({res["skip"]})')
+            ctx['skipped'].append((ctx['group'], name))
             continue
         stamp = time.strftime('%Y-%m-%d %H:%M')
         if out['vram']:                       # the rung's VRAM as the benchmark loaded it (same line as vram_measure.py)
@@ -289,14 +295,15 @@ def main():
     if vm.active('llamacpp-ha') and not o.force:
         sys.exit('llamacpp-ha is active: stop it first (live traffic would skew the numbers) or pass --force')
 
+    vm.install_stop_handler()
     before = {u: vm.active(u) for u in vm.ALL_UNITS}
     date = time.strftime('%Y-%m-%d')
-    results = []
+    results, skipped = [], []
     try:
         for group, services in vm.SERVICES.items():
             items = [t for t in todo if t[0] == group]
-            if items:
-                vm.run_group(group, services, items, date, results, work=worker, config=o.config)
+            if items and not vm.STOP.is_set():
+                vm.run_group(group, services, items, date, results, work=worker, config=o.config, skipped=skipped)
     finally:
         vm.restore_units(before)
 
@@ -306,6 +313,9 @@ def main():
         print(f'  {g}/{n}: {l}')
     if o.commit and results:
         commit(o.config, todo, results, failed, date)
+    if vm.STOP.is_set():
+        vm.report_stop(todo, {(g, n) for g, n, _ in results} | set(skipped))
+        sys.exit(vm.STOPPED)
 
 
 if __name__ == '__main__':

@@ -6,7 +6,7 @@
 # (never duplicated) by a second run, the VRAM line ("via=bench") written next to it, the embedding rung skipped, a failing
 # request written as FAILED (VRAM line too), --slots capping
 # the requests at once, gen = the tokens really generated.
-import http.server, json, os, re, shutil, sys, tempfile, threading, unittest
+import http.server, io, json, os, re, shutil, signal, sys, tempfile, threading, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -22,6 +22,7 @@ class Router(http.server.BaseHTTPRequestHandler):
     requests = []     # (name, prompt chars, has image, max_tokens)
     fail = set()
     short = {}       # model -> tokens it generates before stopping (default: the cap asked for)
+    delay = {}       # model -> seconds a benchmark request (max_tokens > 1) takes to answer
     lock = threading.Lock()
 
     def log_message(self, *a):
@@ -55,6 +56,8 @@ class Router(http.server.BaseHTTPRequestHandler):
             self.requests.append((body['model'], len(text), image, body['max_tokens'], text[:200]))
         if body['model'] in self.fail and body['max_tokens'] > 1:
             return self.reply(500, {'error': 'boom'})
+        if body['max_tokens'] > 1 and body['model'] in self.delay:
+            time.sleep(self.delay[body['model']])
         n = int(len(text) / CHARS_PER_TOKEN) + (IMAGE_TOKENS if image else 0)
         gen = min(body['max_tokens'], self.short.get(body['model'], body['max_tokens']))
         self.reply(200, {'usage': {'prompt_tokens': n, 'completion_tokens': gen},
@@ -111,6 +114,8 @@ class BenchTest(unittest.TestCase):
         Router.requests.clear()
         Router.fail.clear()
         Router.short.clear()
+        Router.delay.clear()
+        vm.STOP.clear()
         by_port = {srv.server_address[1]: srv for srv in self.servers}
         vm.SERVICES = {'SINGLEGPU': [('u0', self.servers[0].server_address[1], [0]),
                                      ('u1', self.servers[1].server_address[1], [1])], 'DUALGPU': []}
@@ -128,6 +133,9 @@ class BenchTest(unittest.TestCase):
         vm.memory_map = lambda unit, since, port, load: {'gpu_w': 900, 'kv': 100}
 
     def tearDown(self):
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        vm.STOP.clear()
         for s in self.servers:
             s.shutdown()
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -233,6 +241,38 @@ class BenchTest(unittest.TestCase):
         self.assertRegex(self.header(ini, 'chat:S')[0], r'@vram .* FAILED .*HTTP 500')    # the instance failed a request
         self.assertNotIn('FAILED', self.header(ini, 'vis:S')[0])
         self.assertNotIn('FAILED', self.header(ini, 'vis:S')[-1])
+
+    def test_stop_keeps_the_finished_rungs_and_lists_the_rest(self):
+        # chat:S and emb:S (skipped) finish on u0 while vis:S is still answering on u1 when STOP arrives
+        Router.delay['vis:S'] = 3
+        threading.Timer(1.5, vm.request_stop).start()
+        out = io.StringIO()
+        real, sys.stdout = sys.stdout, out
+        try:
+            with self.assertRaises(SystemExit) as stopped:
+                self.run_bench()
+        finally:
+            sys.stdout = real
+        self.assertEqual(stopped.exception.code, vm.STOPPED)
+        ini = open(os.path.join(self.dir, 'SINGLEGPU', 'm.ini')).read()
+        self.assertEqual([l.split()[1] for l in self.header(ini, 'chat:S')], ['@vram', '@bench'])   # kept
+        self.assertEqual(self.header(ini, 'vis:S'), [])                       # abandoned: nothing written
+        self.assertIn('remaining: SINGLEGPU/vis:S\n', out.getvalue())          # the skipped embedding counts as done
+        self.assertIn('stopped: 2 of 3 rung(s) done, 1 not done', out.getvalue())
+        self.assertFalse(any(m['loaded'] for srv in self.servers for m in srv.models.values()))   # unloaded
+
+    def test_stop_before_a_group_starts_runs_nothing_more(self):
+        vm.STOP.set()
+        out = io.StringIO()
+        real, sys.stdout = sys.stdout, out
+        try:
+            with self.assertRaises(SystemExit) as stopped:
+                self.run_bench()
+        finally:
+            sys.stdout = real
+        self.assertEqual(stopped.exception.code, vm.STOPPED)
+        self.assertEqual(Router.requests, [])
+        self.assertIn('remaining: SINGLEGPU/chat:S SINGLEGPU/vis:S SINGLEGPU/emb:S\n', out.getvalue())
 
 
 if __name__ == '__main__':

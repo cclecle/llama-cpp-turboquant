@@ -2,11 +2,16 @@
 # /usr/local/sbin/profiles-apply <scope> <job id> - the ONLY thing the web server (www-data) may run as root, through
 # sudo (/etc/sudoers.d/profiles-apply, see install-profiles-apply.sh). It checks its two arguments and starts
 # apply_pending.py as a detached transient unit, so the job survives the HTTP request. Nothing else is accepted.
+#   profiles-apply stop <job id>  - the STOP button: SIGTERM to that job's apply_pending.py only (--kill-whom=main); it
+#                                   tells the tool it runs to stop cleanly (finished rungs committed, units put back)
 key=${1:-}
 id=${2:-}
-# scope: rung:GROUP/name | file:GROUP/file.ini | all | update:file:GROUP/file.ini | update:all | bench:rung:GROUP/name |
-#        bench:file:GROUP/file.ini | bench:all
-[[ $key =~ ^((bench:)?rung:(SINGLEGPU|DUALGPU)/[A-Za-z0-9._:-]+|((update|bench):)?file:(SINGLEGPU|DUALGPU)/[A-Za-z0-9._-]+\.ini|((update|bench):)?all)$ ]] || { echo "bad scope" >&2; exit 2; }
 [[ $id =~ ^[0-9a-f]{16}$ ]] || { echo "bad job id" >&2; exit 2; }
+if [[ $key == stop ]]; then
+    exec /usr/bin/systemctl kill --kill-whom=main --signal=SIGTERM "profiles-apply-$id.service"
+fi
+# scope: rung:GROUP/name | file:GROUP/file.ini | all | update:file:GROUP/file.ini | update:all | bench:rung:GROUP/name |
+#        bench:file:GROUP/file.ini | bench:all | bench:job:<id> | update:job:<id> (RESUME of a stopped job)
+[[ $key =~ ^((bench:)?rung:(SINGLEGPU|DUALGPU)/[A-Za-z0-9._:-]+|((update|bench):)?file:(SINGLEGPU|DUALGPU)/[A-Za-z0-9._-]+\.ini|((update|bench):)?all|(update|bench):job:[0-9a-f]{16})$ ]] || { echo "bad scope" >&2; exit 2; }
 exec /usr/bin/systemd-run --quiet --unit="profiles-apply-$id" --collect \
     /usr/bin/python3 /home/chacha/fleet/apply_pending.py "$key" "$id"
