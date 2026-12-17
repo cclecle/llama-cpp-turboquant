@@ -182,7 +182,9 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NONE,           // no speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,   // standalone draft model speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   // Eagle3 speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE,    // Eagle-1/2 speculative decoding (e.g. Mistral EAGLE)
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      // Multi-token prediction
+    COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, // MTP with adaptive draft depth
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   // DFlash speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
@@ -350,6 +352,8 @@ struct common_params_model {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    int32_t n_min_adaptive = 3; // minimum adaptive MTP draft depth (the default cold start is three steps below --spec-draft-n-max, bounded by this floor)
+    int32_t n_start        = 0; // explicit initial adaptive MTP draft depth; 0 = the default (clamped to [n_min_adaptive, n_max])
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -369,6 +373,15 @@ struct common_params_speculative_draft {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+
+    // The draft's KV placement is deliberately independent of the target's. A draft head is tiny
+    // (an EAGLE head is ~8 kB/token) but runs several sequential decodes per target step, so it is
+    // latency-bound: keeping its KV in host RAM costs far more than the VRAM it saves.
+    bool kv_offload = true;
+
+    // ... but when the offload is what makes the context fit at all, the VRAM matters more than the
+    // draft latency. opt in with --spec-draft-cpu-kv-cells to spill the draft KV like the target's
+    bool cpu_kv_cells = false;
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -416,14 +429,20 @@ struct common_params_speculative {
         return !draft.mparams.empty();
     }
 
+    bool has_mtp() const {
+        return std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+        });
+    }
+
     bool has_synth() const {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+        bool needs_rs_seq = has_mtp() || std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE   ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
@@ -610,6 +629,8 @@ struct common_params {
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading
+    int32_t n_cpu_kv_layers = 0;   // keep the KV of this many layers in host RAM (0 = all in VRAM)
+    int32_t n_cpu_kv_cells  = 0;   // keep the last N cells of every slot's KV in host RAM (0 = all in VRAM)
     bool warmup            = true;  // warmup run
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
@@ -667,6 +688,7 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    bool    mtmd_checkpoints    = false; // allow context checkpoints on batches that processed media
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled

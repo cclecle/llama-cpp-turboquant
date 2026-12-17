@@ -1249,8 +1249,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
     // the draft context is created from the same base params and follows the main context, fit both together
     const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_mtp  = params.speculative.has_mtp();
 
     common_params params_dft = common_base_params_to_speculative(params);
 
@@ -1283,6 +1282,37 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
+
+    // The facade-slots 'auto' sizing happens inside model load, where the context parameters are
+    // not visible - hand the ones the estimate needs down the same env channel the other
+    // moe-hybrid knobs already use. Bytes per element for the KV cache types (block size folded
+    // in), the real context length, and the draft model's file size if one is configured.
+    {
+        const char * fs = getenv("GGML_MOE_HYBRID_FACADE_SLOTS");
+        if (fs != nullptr && strcmp(fs, "auto") == 0) {
+            common_set_env("GGML_MOE_HYBRID_AUTO_CTX", std::to_string(cparams.n_ctx));
+            const double bpe_k = (double) ggml_type_size(cparams.type_k) / ggml_blck_size(cparams.type_k);
+            const double bpe_v = (double) ggml_type_size(cparams.type_v) / ggml_blck_size(cparams.type_v);
+            common_set_env("GGML_MOE_HYBRID_AUTO_KV_BPE_K", std::to_string(bpe_k));
+            common_set_env("GGML_MOE_HYBRID_AUTO_KV_BPE_V", std::to_string(bpe_v));
+            int64_t draft_bytes = 0;
+            if (!params.speculative.draft.mparams.empty()) {
+                FILE * f = fopen(params.speculative.draft.mparams.path.c_str(), "rb");
+                if (f != nullptr) {
+                    fseek(f, 0, SEEK_END);
+                    draft_bytes = (int64_t) ftell(f);
+                    fclose(f);
+                }
+                // the draft also carries its own KV cache and buffers; a flat margin covers them
+                draft_bytes += 512ll*1024*1024;
+            }
+            common_set_env("GGML_MOE_HYBRID_AUTO_DRAFT_BYTES", std::to_string(draft_bytes));
+            // recurrent-state rows for hybrid-memory models (delta-net etc.): the rs cache
+            // allocates r/s tensors of mem_size*(1+n_rs_seq) rows per recurrent layer
+            const int64_t rs_rows = (int64_t) cparams.n_seq_max * (1 + params.speculative.need_n_rs_seq());
+            common_set_env("GGML_MOE_HYBRID_AUTO_RS_ROWS", std::to_string(rs_rows));
+        }
+    }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
@@ -1440,6 +1470,76 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 }
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+    // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
+    // bounds, and they have different severities:
+    //
+    // 1. correctness - recurrent rollback coverage.  A verify batch decodes n_max + 1 query rows
+    //    and a partial accept rolls the recurrent (chunked-GDN) state back into that same batch.
+    //    The sequential GDN kernel writes n_rs_seq + 1 = n_max + 1 rollback snapshots, and the
+    //    whole-batch chunked kernel threshold is floored at max(K, 16, n_rs_batch) with
+    //    n_rs_batch = n_max + 1, so every verify batch runs the sequential kernel and restores
+    //    snapshots it wrote.  The "16" in that floor is the constant the K-independent chunked
+    //    path was built around (K <= 16, i.e. n_max <= 15); a deeper draft makes K the active
+    //    floor and re-introduces the K-dependent prefill/verify boundary.  This bound is hard,
+    //    which is why the clamp stays at 15.  (test-rs-depth, the deterministic snapshot sweep,
+    //    is green for n_rs_seq 1..15 on qwen35 / dsv4 / kimi-k3 / qwen4exp, including deep
+    //    drafts n_tokens = n_rs_batch > K.)
+    //
+    // 2. greedy purity - kernel-family switches at 8 rows.  A verify wider than 8 rows changes
+    //    kernel family in more than one place: the HIP FA chooser switches from the tile kernel
+    //    to the MMA/WMMA kernel above 8 query rows (ggml/src/ggml-cuda/fattn.cu, the Q->ne[1] > 8
+    //    switch), and the matmuls switch from the MMVQ/MMVF families (ncols <= MMVQ_MAX_BATCH_SIZE
+    //    = 8) to MMQ.  None of these families is bit-identical to the W=1 kernel, so a verify of
+    //    more than 8 rows can disagree with a W=1 decode on a greedy near-tie (measured 2026-09-13:
+    //    27B UD-Q4_K_XL, W=1..8 one logits hash and W=9..16 another, with FA disabled too, so it is
+    //    not only the FA chooser).  This is a trade, not a correctness bound: depth 8..15 keeps the
+    //    throughput win (measured 2026-09-13: 27B UD-Q4_K_XL recall n_max 15 = 116 t/s vs 71 at
+    //    n_max 7) and only risks a near-tie flip, so it is allowed with a warning-level notice.
+    //    qwen4exp also had its own QSA decode arm flip at W > 8 (dense below, sparse above) on top
+    //    of these; the arm is now band-matched to the verify width (src/models/qwen4exp.cpp), so
+    //    that larger dense-vs-sparse divergence is gone and only the kernel-family near-ties remain.
+    //
+    // The clamp lives here rather than in the argument parser so it runs once, after the final
+    // verbosity is known, and before the model/context are created (both see the capped depth).
+    // The notices are W level: llama-server's default INFO threshold shows them, while llama-cli's
+    // default ERROR threshold hides them (-lv 2 to see them).  See GREEDY-PURITY.md 11 and 19.
+    //
+    // LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 opts out for experiments: the depth is then honoured as given
+    // (with a warning).
+    if (params.speculative.draft.n_max > 7) {
+        static const bool clamp_enabled = []() {
+            const char * env = getenv("LLAMA_SPEC_DRAFT_N_MAX_CLAMP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (params.speculative.draft.n_max > 15) {
+            if (clamp_enabled) {
+                // WRN: the clamp is a notice, not a failure, and the run continues.  Visibility
+                // note: llama-server's default INFO threshold shows it, while llama-cli's default
+                // ERROR threshold hides it (-lv 2 to see it).
+                LOG_WRN("--spec-draft-n-max %d exceeds the maximum of 15; clamping to 15 (a deeper "
+                        "verify batch is no longer covered by the recurrent rollback snapshot set).  "
+                        "Set LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 to keep %d if you accept that risk.\n",
+                        params.speculative.draft.n_max, params.speculative.draft.n_max);
+                params.speculative.draft.n_max = 15;
+            } else {
+                LOG_ERR("--spec-draft-n-max %d is above the supported maximum of 15 and "
+                        "LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0 is set: keeping it.  A verify batch deeper "
+                        "than the recurrent snapshot set is not guaranteed to restore a correctly "
+                        "decoded boundary which may lead to incoherent model output.\n",
+                        params.speculative.draft.n_max);
+            }
+        }
+        if (params.speculative.draft.n_max > 7) {
+            // WRN: this is a trade, not a failure, and the run continues.  Reported as four
+            // separate warnings so each line stays short and readable in a terminal.
+            LOG_WRN("--spec-draft-n-max %d is above 7. While drafts this deep are supported, a verify batch of\n",
+                    params.speculative.draft.n_max);
+            LOG_WRN("%s", "more than 8 rows takes different flash-attention and matmul kernels. This means that\n");
+            LOG_WRN("%s", "the speculative drafter's output may drift non-deterministically on occasion. The output\n");
+            LOG_WRN("%s", "of the model still remains valid and coherent however.  Continuing...\n");
+        }
+    }
+
     common_init_result_ptr res(new common_init_result(params, model_only));
 
     llama_model * model = res->model();
@@ -1727,7 +1827,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.load_mtp                    = params.load_mtp || params.speculative.has_mtp();
 
     return mparams;
 }
@@ -1773,6 +1873,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
     cparams.offload_kqv       = !params.no_kv_offload;
+    cparams.n_cpu_kv_layers   = params.n_cpu_kv_layers;
+    cparams.n_cpu_kv_cells    = params.n_cpu_kv_cells;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;

@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-slot-io.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -27,6 +28,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -1172,6 +1175,21 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // [TAG_SLOT_IO_ASYNC] slot state file I/O, kept off the inference thread
+    // declared after the queues: the pool must join its threads before the queues its jobs post into are destroyed
+    slot_io_pool slot_io;
+
+    // incremented when the contexts are destroyed, a slot restore that started under another generation is dropped
+    uint64_t ctx_generation = 1;
+
+    // slots with a state file read in flight [TAG_SLOT_IO_ASYNC]
+    // not a slot_state: a reserved slot holds no task, and is_processing() implies slot.task
+    std::set<int> slots_io_pending;
+
+    bool slot_io_busy(const server_slot & slot) const {
+        return slots_io_pending.find(slot.id) != slots_io_pending.end();
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
@@ -1189,6 +1207,11 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+
+        // the I/O pool keeps running: its jobs touch only files and the task queues, never a llama_context
+        // a restore in flight still posts its apply task, the generation check rejects it
+        ctx_generation++;
+        slots_io_pending.clear();
 
         spec.reset();
         spec_init.reset();
@@ -1271,9 +1294,7 @@ private:
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
-        const bool spec_mtp = std::find(params_base.speculative.types.begin(),
-                                        params_base.speculative.types.end(),
-                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+        const bool spec_mtp = params_base.speculative.has_mtp();
         const bool has_spec = has_draft || spec_mtp;
 
         if (callback_state) {
@@ -1877,7 +1898,7 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx });
+            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx, slot_io_busy(slot) });
         }
         return res;
     }
@@ -1889,7 +1910,7 @@ private:
         }
 
         for (auto & slot : slots) {
-            if (slot.id != id_slot_keep && !slot.is_processing()) {
+            if (slot.id != id_slot_keep && !slot.is_processing() && !slot_io_busy(slot)) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
                 if (slot.prompt_save(*prompt_cache)) {
@@ -1949,7 +1970,7 @@ private:
         }
 
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.is_processing() || slot_io_busy(slot)) {
                 continue;
             }
 
@@ -2400,6 +2421,59 @@ private:
         queue_results.send(std::move(res));
     }
 
+    // [TAG_STATE_SEQ_STATUS] why a slot restore failed, all HTTP 400 with a different "type" field
+    // only slot_state_corrupt_error means that the file is bad, the two others are about this instance
+    static enum error_type slot_state_error_type(llama_state_seq_status status) {
+        switch (status) {
+            case LLAMA_STATE_SEQ_STATUS_NO_SPACE:     return ERROR_TYPE_SLOT_STATE_TOO_LARGE;
+            case LLAMA_STATE_SEQ_STATUS_INCOMPATIBLE: return ERROR_TYPE_SLOT_STATE_INCOMPATIBLE;
+            case LLAMA_STATE_SEQ_STATUS_CORRUPT:
+            case LLAMA_STATE_SEQ_STATUS_IO_ERROR:
+            case LLAMA_STATE_SEQ_STATUS_OK:
+                break;
+        }
+        return ERROR_TYPE_SLOT_STATE_CORRUPT;
+    }
+
+    static std::string slot_state_error_msg(llama_state_seq_status status, int32_t n_ctx_slot) {
+        switch (status) {
+            case LLAMA_STATE_SEQ_STATUS_NO_SPACE:
+                return string_format(
+                        "Unable to restore slot, the saved state is larger than this slot's context of %d tokens. "
+                        "The file is still valid for a larger slot - do not delete it.", n_ctx_slot);
+            case LLAMA_STATE_SEQ_STATUS_INCOMPATIBLE:
+                return "Unable to restore slot, the state was saved by an instance with a different KV cache type, "
+                       "layer count or embedding size. The file is still valid for that instance - do not delete it. "
+                       "See the server log for the exact mismatch.";
+            case LLAMA_STATE_SEQ_STATUS_IO_ERROR:
+                return "Unable to restore slot, the state file could not be read.";
+            case LLAMA_STATE_SEQ_STATUS_CORRUPT:
+            case LLAMA_STATE_SEQ_STATUS_OK:
+                break;
+        }
+        return "Unable to restore slot, the state file is unreadable or truncated.";
+    }
+
+    // identity of the media encoder, stored in the slot save file
+    // the media chunk ids hash the media bytes only, they also match the output of another mmproj or of other image token limits
+    std::string mtmd_fingerprint() const {
+        if (!mctx) {
+            return "";
+        }
+
+        long mmproj_size = -1;
+        if (FILE * f = std::fopen(params_base.mmproj.path.c_str(), "rb")) {
+            if (std::fseek(f, 0, SEEK_END) == 0) {
+                mmproj_size = std::ftell(f);
+            }
+            std::fclose(f);
+        }
+
+        return params_base.mmproj.path + "|" + std::to_string(mmproj_size)
+             + "|" + std::to_string(params_base.image_min_tokens)
+             + "|" + std::to_string(params_base.image_max_tokens);
+    }
+
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
@@ -2832,7 +2906,7 @@ private:
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_dft(ctx_dft, slot.id, SLOT_CKPT_FLAGS_DFT);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -2849,113 +2923,100 @@ private:
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
     static constexpr uint32_t SLOT_CKPT_VERSION = 1;
 
-    static bool ckpt_read(std::ifstream & ifs, void * dst, size_t size, size_t & n_read) {
-        if (!ifs.read((char *) dst, size)) {
-            return false;
-        }
-        n_read += size;
-        return true;
+    // the draft data of a prompt checkpoint is the full state: a plain KV cache writes nothing with PARTIAL_ONLY
+    static constexpr llama_state_seq_flags SLOT_CKPT_FLAGS_DFT = LLAMA_STATE_SEQ_FLAGS_NONE;
+
+    template <typename Buf>
+    static void ckpt_write_buf(slot_byte_writer & w, const Buf & buf) {
+        const uint64_t n = buf.size();
+        w.pod(n);
+        w.raw(buf.data(), n);
     }
 
     template <typename Buf>
-    static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, size_t & n_read) {
+    static bool ckpt_read_buf(slot_byte_reader & r, Buf & buf) {
         uint64_t n = 0;
         // check the size against the bytes left in the file before allocating, the size field may be corrupted
-        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
+        if (!r.pod(n) || n > r.remaining()) {
             return false;
         }
         buf.resize(n);
-        return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
+        return n == 0 || r.raw(buf.data(), n);
     }
 
-    static void ckpt_write(std::ofstream & ofs, const void * src, size_t size, size_t & n_written) {
-        ofs.write((const char *) src, size);
-        n_written += size;
-    }
-
-    template <typename Buf>
-    static void ckpt_write_buf(std::ofstream & ofs, const Buf & buf, size_t & n_written) {
-        const uint64_t n = buf.size();
-        ckpt_write(ofs, &n, sizeof(n), n_written);
-        if (n > 0) {
-            ckpt_write(ofs, buf.data(), n, n_written);
-        }
-    }
-
-    // returns false if the appendix could not be written completely
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
-        n_written = 0;
-        if (slot.prompt.checkpoints.empty()) {
-            return true;
-        }
-        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
-        if (!ofs) {
-            SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
+    // consume the magic if the next block starts with it
+    static bool slot_block_begin(slot_byte_reader & r, uint32_t magic) {
+        uint32_t cur = 0;
+        if (r.remaining() < sizeof(cur)) {
             return false;
         }
-        const uint32_t magic   = SLOT_CKPT_MAGIC;
-        const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
-        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
-        ckpt_write(ofs, &version, sizeof(version), n_written);
-        ckpt_write(ofs, &count,   sizeof(count),   n_written);
-        for (const auto & ckpt : slot.prompt.checkpoints) {
-            const auto & cur = *ckpt;
-            ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
-            ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
-            ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
-            ckpt_write_buf(ofs, cur.data_dft,  n_written);
-            ckpt_write_buf(ofs, cur.data_spec, n_written);
-        }
-        ofs.flush();
-        if (!ofs) {
-            SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
+        std::memcpy(&cur, r.data + r.off, sizeof(cur));
+        if (cur != magic) {
             return false;
         }
-        SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
-                count, (float) n_written / 1024 / 1024, filepath.c_str());
+        r.off += sizeof(cur);
         return true;
     }
 
+    // go back to the start of an unusable block, the next reader sees the same bytes
+    static size_t slot_block_reject(slot_byte_reader & r, size_t start) {
+        r.bad = false;
+        r.off = start;
+        return 0;
+    }
+
+    void save_slot_checkpoints(slot_byte_writer & w, const server_slot & slot, const std::string & filename) const {
+        if (slot.prompt.checkpoints.empty()) {
+            return;
+        }
+        const size_t start = w.size();
+        const uint32_t count = (uint32_t) slot.prompt.checkpoints.size();
+        w.pod(SLOT_CKPT_MAGIC);
+        w.pod(SLOT_CKPT_VERSION);
+        w.pod(count);
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            const auto & cur = *ckpt;
+            w.pod(cur.n_tokens);
+            w.pod(cur.pos_min);
+            w.pod(cur.pos_max);
+            ckpt_write_buf(w, cur.data_tgt);
+            ckpt_write_buf(w, cur.data_dft);
+            ckpt_write_buf(w, cur.data_spec);
+        }
+        SLT_INF(slot, "appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
+                count, (float) (w.size() - start) / 1024 / 1024, filename.c_str());
+    }
+
     // returns the number of bytes consumed, 0 if there is no usable appendix
-    size_t load_slot_checkpoints(const std::string & filepath, size_t offset, server_slot & slot) const {
-        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
-        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
-        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
+    size_t load_slot_checkpoints(slot_byte_reader & r, server_slot & slot, const std::string & filename) const {
+        const size_t start = r.off;
+        if (!slot_block_begin(r, SLOT_CKPT_MAGIC)) {
             return 0;
         }
-        const size_t n_avail = file_size - offset; // bytes after the llama state payload
-        size_t n_read = 0;
-        uint32_t magic   = 0;
         uint32_t version = 0;
         uint32_t count   = 0;
-        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_CKPT_MAGIC) {
-            return 0;
-        }
-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_CKPT_VERSION ||
-            !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
-            SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
-            return 0;
+        if (!r.pod(version) || version != SLOT_CKPT_VERSION || !r.pod(count)) {
+            SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filename.c_str());
+            return slot_block_reject(r, start);
         }
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         for (uint32_t i = 0; i < count; ++i) {
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
             auto & cur = *ckpt;
             cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
-            if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
-                !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
-                !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
-                SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
-                return 0;
+            if (!r.pod(cur.n_tokens) ||
+                !r.pod(cur.pos_min)  ||
+                !r.pod(cur.pos_max)  ||
+                !ckpt_read_buf(r, cur.data_tgt) ||
+                !ckpt_read_buf(r, cur.data_dft) ||
+                !ckpt_read_buf(r, cur.data_spec)) {
+                SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filename.c_str());
+                return slot_block_reject(r, start);
             }
             // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
             if (cur.data_tgt.empty()) {
-                SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
-                return 0;
+                SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filename.c_str());
+                return slot_block_reject(r, start);
             }
             checkpoints.push_back(std::move(ckpt));
             if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
@@ -2964,18 +3025,18 @@ private:
         }
         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
         if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
-            const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, SLOT_CKPT_FLAGS_DFT);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
             if (!ok) {
-                SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", filepath.c_str());
+                SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", filename.c_str());
                 for (auto & cur : checkpoints) {
                     cur->clear_dft();
                 }
             }
         }
         slot.prompt.checkpoints.assign(checkpoints.begin(), checkpoints.end());
-        SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filepath.c_str());
-        return n_read;
+        SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filename.c_str());
+        return r.off - start;
     }
 
     // the live draft state follows the checkpoints: the full draft context and the speculative state
@@ -2983,9 +3044,7 @@ private:
     static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
     static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
 
-    // returns false if the draft state could not be written completely
-    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
-        n_written = 0;
+    void save_slot_draft(slot_byte_writer & w, const server_slot & slot, const std::string & filename) const {
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
@@ -2994,69 +3053,83 @@ private:
         }
         common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (data_dft.empty() && data_spec.empty()) {
-            return true;
+            return;
         }
-        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
-        if (!ofs) {
-            SLT_WRN(slot, "failed to append the draft state to '%s'\n", filepath.c_str());
-            return false;
-        }
-        const uint32_t magic   = SLOT_DRAFT_MAGIC;
-        const uint32_t version = SLOT_DRAFT_VERSION;
-        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
-        ckpt_write(ofs, &version, sizeof(version), n_written);
-        ckpt_write_buf(ofs, data_dft,  n_written);
-        ckpt_write_buf(ofs, data_spec, n_written);
-        ofs.flush();
-        if (!ofs) {
-            SLT_WRN(slot, "failed to append the draft state to '%s' - the draft state is incomplete\n", filepath.c_str());
-            return false;
-        }
-        SLT_INF(slot, "appended the draft state (%.3f MiB) to '%s'\n", (float) n_written / 1024 / 1024, filepath.c_str());
-        return true;
+        const size_t start = w.size();
+        w.pod(SLOT_DRAFT_MAGIC);
+        w.pod(SLOT_DRAFT_VERSION);
+        ckpt_write_buf(w, data_dft);
+        ckpt_write_buf(w, data_spec);
+        SLT_INF(slot, "appended the draft state (%.3f MiB) to '%s'\n", (float) (w.size() - start) / 1024 / 1024, filename.c_str());
     }
 
     // returns the number of bytes consumed, 0 if there is no usable draft state
     // the draft starts empty unless the file holds a draft state that fits the draft context
-    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
+    size_t load_slot_draft(slot_byte_reader & r, server_slot & slot, const std::string & filename) const {
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
-        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
-        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
-        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
+        const size_t start = r.off;
+        if (!slot_block_begin(r, SLOT_DRAFT_MAGIC)) {
             return 0;
         }
-        const size_t n_avail = file_size - offset;
-        size_t n_read = 0;
-        uint32_t magic   = 0;
         uint32_t version = 0;
-        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_DRAFT_MAGIC) {
-            return 0;
-        }
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
-            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
-            !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
-            SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
-            return 0;
+        if (!r.pod(version) || version != SLOT_DRAFT_VERSION ||
+            !ckpt_read_buf(r, data_dft) ||
+            !ckpt_read_buf(r, data_spec)) {
+            SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filename.c_str());
+            return slot_block_reject(r, start);
         }
+        const size_t n_read = r.off - start;
         if (!data_dft.empty()) {
             if (ctx_dft == nullptr ||
                 llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
                 if (ctx_dft != nullptr) {
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                 }
-                SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
+                SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filename.c_str());
                 return n_read;
             }
         }
         if (!data_spec.empty()) {
             common_speculative_set_state(spec.get(), slot.id, data_spec);
         }
-        SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
+        SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filename.c_str());
         return n_read;
+    }
+
+    // the identity of the media encoder follows the draft state when the prompt holds media
+    // a reader that does not know this block stops before it
+    static constexpr uint32_t SLOT_MTMD_MAGIC   = 0x44544d53; // "SMTD"
+    static constexpr uint32_t SLOT_MTMD_VERSION = 1;
+
+    static bool slot_has_media(const server_slot & slot) {
+        return slot.prompt.tokens.find_next_media_chunk(0).first != nullptr;
+    }
+
+    void save_slot_mtmd(slot_byte_writer & w, const server_slot & slot) const {
+        if (!slot_has_media(slot)) {
+            return;
+        }
+        w.pod(SLOT_MTMD_MAGIC);
+        w.pod(SLOT_MTMD_VERSION);
+        ckpt_write_buf(w, mtmd_fingerprint());
+    }
+
+    // returns the number of bytes consumed, 0 if the file holds no usable fingerprint
+    static size_t load_slot_mtmd(slot_byte_reader & r, std::string & fingerprint) {
+        const size_t start = r.off;
+        if (!slot_block_begin(r, SLOT_MTMD_MAGIC)) {
+            return 0;
+        }
+        uint32_t version = 0;
+        if (!r.pod(version) || version != SLOT_MTMD_VERSION || !ckpt_read_buf(r, fingerprint)) {
+            fingerprint.clear();
+            return slot_block_reject(r, start);
+        }
+        return r.off - start;
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -3107,7 +3180,7 @@ private:
                         break;
                     }
 
-                    if (slot->is_processing()) {
+                    if (slot->is_processing() || slot_io_busy(*slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
@@ -3280,7 +3353,7 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (slot->is_processing() || slot_io_busy(*slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
@@ -3301,48 +3374,66 @@ private:
                     }
 
                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
-                    const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
-                        reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+                    const llama_token * packed_tokens = reinterpret_cast<const llama_token *>(packed.data());
+                    const size_t n_packed    = packed.size() / sizeof(llama_token);
+                    const size_t token_count = slot->prompt.tokens.size();
+
+                    // [TAG_SLOT_IO_ASYNC] phase A, on the inference thread: build the complete file image in host memory
+                    // only the state reads touch the device, the slot is free again once this returns
+                    slot_byte_writer w;
+                    w.buf.resize(llama_state_seq_get_file_size(ctx_tgt, slot->id, n_packed));
+
+                    const size_t nwrite = llama_state_seq_save_buffer(ctx_tgt, w.buf.data(), w.buf.size(), slot->id, packed_tokens, n_packed);
                     if (nwrite == 0) {
-                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
+                        send_error(task, "Unable to save slot, failed to serialize the sequence state", ERROR_TYPE_SERVER);
                         break;
                     }
+                    w.buf.resize(nwrite);
 
-                    size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
-                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
-                        break;
+                    save_slot_checkpoints(w, *slot, filename);
+                    save_slot_draft(w, *slot, filename);
+                    save_slot_mtmd(w, *slot);
+
+                    // [TAG_SLOT_IO_ASYNC] phase B, off the inference thread: write, fsync and rename the image
+                    {
+                        auto image = std::make_shared<std::vector<uint8_t>>(std::move(w.buf));
+
+                        const int id_task = task.id;
+
+                        auto job = [this, image, filepath, filename, id_slot, id_task, token_count, t_start]() {
+                            std::string err;
+                            if (!slot_file_write(filepath, *image, err)) {
+                                send_error(id_task, "Unable to save slot: " + err, ERROR_TYPE_SERVER);
+                                return;
+                            }
+
+                            auto res = std::make_unique<server_task_result_slot_save_load>();
+                            res->id       = id_task;
+                            res->id_slot  = id_slot;
+                            res->filename = filename;
+                            res->is_save  = true;
+                            res->n_tokens = token_count;
+                            res->n_bytes  = image->size();
+                            res->t_ms     = (ggml_time_us() - t_start) / 1000.0;
+                            queue_results.send(std::move(res));
+                        };
+
+                        if (!slot_io.submit(std::move(job))) {
+                            // the queue is full - the caller retries, a write here would stall every slot
+                            send_error(task, "Unable to save slot, too many slot state transfers in flight", ERROR_TYPE_UNAVAILABLE);
+                        }
                     }
-
-                    size_t nwrite_dft = 0;
-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
-                        send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    const int64_t t_end = ggml_time_us();
-                    const double t_save_ms = (t_end - t_start) / 1000.0;
-
-                    auto res = std::make_unique<server_task_result_slot_save_load>();
-                    res->id       = task.id;
-                    res->id_slot  = id_slot;
-                    res->filename = filename;
-                    res->is_save  = true;
-                    res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
-                    res->t_ms     = t_save_ms;
-                    queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
+                    // [TAG_SLOT_IO_ASYNC] phase A: reserve the slot, a worker reads the file while the other slots keep running
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (slot->is_processing() || slot_io_busy(*slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
@@ -3351,44 +3442,138 @@ private:
 
                     const int64_t t_start = ggml_time_us();
 
-                    std::string filename = task.slot_action.filename;
-                    std::string filepath = task.slot_action.filepath;
+                    const std::string filename = task.slot_action.filename;
+                    const std::string filepath = task.slot_action.filepath;
 
-                    size_t nread = 0;
-                    try {
-                        size_t n_packed = 0;
-                        llama_tokens packed;
-                        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-                        if (nread != 0) {
-                            packed.resize(std::max<size_t>(1, n_packed));
-                            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
-                        }
-                        if (nread == 0) {
-                            throw std::runtime_error("No available space in KV cache or invalid slot save file");
-                        }
-                        packed.resize(n_packed);
+                    // hold the slot so no completion request grabs it between the read and the apply
+                    slots_io_pending.insert(id_slot);
 
-                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+                    const int      id_task = task.id;
+                    const uint64_t gen     = ctx_generation;
 
-                        if (restored.size() > (size_t) slot->n_ctx) {
-                            throw std::runtime_error("Restored prompt does not fit in the slot context");
+                    auto job = [this, filepath, filename, id_slot, id_task, t_start, gen]() {
+                        auto bytes = std::make_shared<std::vector<uint8_t>>();
+                        std::string err;
+                        if (!slot_file_read(filepath, *bytes, err)) {
+                            bytes->clear();
                         }
 
-                        if (!restored.validate(ctx_tgt)) {
-                            throw std::runtime_error("Invalid tokens in slot save file");
-                        }
+                        // post the apply task even on failure, only it releases the slot reservation
+                        server_task apply(SERVER_TASK_TYPE_SLOT_RESTORE_APPLY);
+                        apply.id                    = id_task;
+                        apply.slot_action.id_slot   = id_slot;
+                        apply.slot_action.filename  = filename;
+                        apply.slot_action.filepath  = filepath;
+                        apply.slot_state_bytes      = std::move(bytes);
+                        apply.slot_state_err        = std::move(err);
+                        apply.slot_state_t_start    = t_start;
+                        apply.slot_state_gen        = gen;
+                        queue_tasks.post(std::move(apply), true);
+                    };
 
-                        slot->prompt.clear();
-                        slot->prompt.tokens = std::move(restored);
-                    } catch (const std::exception & err) {
-                        slot->prompt_clear();
-                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                    if (!slot_io.submit(std::move(job))) {
+                        slots_io_pending.erase(id_slot);
+                        send_error(task, "Unable to restore slot, too many slot state transfers in flight", ERROR_TYPE_UNAVAILABLE);
+                    }
+                } break;
+            case SERVER_TASK_TYPE_SLOT_RESTORE_APPLY:
+                {
+                    // [TAG_SLOT_IO_ASYNC] phase B: the file is in memory, only the host -> device copy and the slot bookkeeping are left
+                    if (task.slot_state_gen != ctx_generation) {
+                        // the state belongs to a context that no longer exists, its slot reservation is already gone
+                        send_error(task, "Unable to restore slot, the model was reloaded while the state was being read", ERROR_TYPE_UNAVAILABLE);
                         break;
                     }
 
+                    const int id_slot = task.slot_action.id_slot;
+                    server_slot * slot = get_slot_by_id(id_slot);
+                    if (slot == nullptr) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    // release the reservation of phase A before anything below can fail
+                    // a task deferred for this slot while the read was in flight is offered again, as slot.release() does
+                    if (slots_io_pending.erase(id_slot) > 0) {
+                        queue_tasks.pop_deferred_task(id_slot);
+                    }
+
+                    const int64_t t_start = task.slot_state_t_start;
+
+                    const std::string filename = task.slot_action.filename;
+
+                    if (!task.slot_state_err.empty() || !task.slot_state_bytes || task.slot_state_bytes->empty()) {
+                        send_error(task, "Unable to restore slot, " + (task.slot_state_err.empty() ? std::string("the state file is empty") : task.slot_state_err),
+                                ERROR_TYPE_SLOT_STATE_CORRUPT);
+                        break;
+                    }
+
+                    const std::vector<uint8_t> & image = *task.slot_state_bytes;
+
+                    llama_state_seq_status status = LLAMA_STATE_SEQ_STATUS_OK;
+
+                    // the first pass reads the header only, to size the buffer of the packed tokens
+                    size_t n_packed = 0;
+                    size_t nread = llama_state_seq_load_buffer(ctx_tgt, image.data(), image.size(), slot->id, nullptr, 0, &n_packed, &status);
+
+                    llama_tokens packed;
+                    if (nread != 0) {
+                        packed.resize(std::max<size_t>(1, n_packed));
+                        nread = llama_state_seq_load_buffer(ctx_tgt, image.data(), image.size(), slot->id, packed.data(), packed.size(), &n_packed, &status);
+                    }
+
+                    if (nread == 0) {
+                        // the load clears the target sequence before it can fail, so the cached tokens are stale whatever the reason
+                        slot->prompt_clear();
+                        send_error(task, slot_state_error_msg(status, slot->n_ctx), slot_state_error_type(status));
+                        break;
+                    }
+
+                    packed.resize(n_packed);
+
+                    server_tokens restored;
+                    try {
+                        restored = server_tokens::deserialize(packed, mctx != nullptr);
+                        if (!restored.validate(ctx_tgt)) {
+                            throw std::runtime_error("the token list does not match the media chunks");
+                        }
+                    } catch (const std::exception & err) {
+                        slot->prompt_clear();
+                        send_error(task, std::string("Unable to restore slot, ") + err.what(), ERROR_TYPE_SLOT_STATE_CORRUPT);
+                        break;
+                    }
+
+                    if (restored.size() > (size_t) slot->n_ctx) {
+                        slot->prompt_clear();
+                        send_error(task, slot_state_error_msg(LLAMA_STATE_SEQ_STATUS_NO_SPACE, slot->n_ctx),
+                                slot_state_error_type(LLAMA_STATE_SEQ_STATUS_NO_SPACE));
+                        break;
+                    }
+
+                    slot->prompt.clear();
+                    slot->prompt.tokens = std::move(restored);
+
                     // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    slot_byte_reader r(image.data(), image.size());
+                    r.seek(nread);
+
+                    const size_t nread_ckpt = load_slot_checkpoints(r, *slot, filename);
+                    const size_t nread_dft  = load_slot_draft(r, *slot, filename);
+
+                    std::string fp_file;
+                    const size_t nread_mtmd = load_slot_mtmd(r, fp_file);
+
+                    // the media chunk ids hash the media bytes only, they also match the output of another encoder
+                    // a text-only prompt restores with any mmproj, or without one
+                    if (slot_has_media(*slot)) {
+                        const std::string fp_cur = mtmd_fingerprint();
+                        if (fp_file != fp_cur) {
+                            SLT_ERR(*slot, "media fingerprint mismatch in '%s' (file '%s', current '%s')\n", filename.c_str(), fp_file.c_str(), fp_cur.c_str());
+                            slot->prompt_clear();
+                            send_error(task, "Unable to restore slot, the file was saved with a different multimodal projector or different image token limits", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3399,7 +3584,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = nread + nread_ckpt + nread_dft + nread_mtmd;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3411,7 +3596,7 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (slot->is_processing() || slot_io_busy(*slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
@@ -4314,14 +4499,16 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                const bool full_seq_only = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, full_seq_only);
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
                                     if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                        !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                        !cur.load_dft(ctx_dft, slot.id, SLOT_CKPT_FLAGS_DFT)) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
                                         }
@@ -4623,8 +4810,8 @@ private:
                         do_checkpoint = false;
                     }
 
-                    // do not checkpoint after mtmd chunks
-                    do_checkpoint = do_checkpoint && !has_mtmd;
+                    // do not checkpoint after mtmd chunks, unless asked to (--mtmd-checkpoints)
+                    do_checkpoint = do_checkpoint && (!has_mtmd || params_base.mtmd_checkpoints);
 
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
@@ -5028,6 +5215,9 @@ private:
                         }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                        // the accepted prefix is replayed next round, so report it now (used by the adaptive MTP controller)
+                        common_speculative_accept_partial(spec.get(), slot.id, accepted.size() - 1);
+
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 

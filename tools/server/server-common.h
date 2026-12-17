@@ -67,6 +67,16 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+
+    // Why a slot restore failed. These stay HTTP 400 and differ only in the "type" field, so a
+    // caller that caches state files can react without matching on message text:
+    //   TOO_LARGE    - the file is fine, this slot is just too small for it. Keep the file.
+    //   INCOMPATIBLE - wrong KV type, layer count or row size for this instance. Keep the file,
+    //                  it may still be valid for the instance that wrote it.
+    //   CORRUPT      - unreadable or truncated. This one is worth deleting.
+    ERROR_TYPE_SLOT_STATE_TOO_LARGE,    // custom error
+    ERROR_TYPE_SLOT_STATE_INCOMPATIBLE, // custom error
+    ERROR_TYPE_SLOT_STATE_CORRUPT,      // custom error
 };
 
 // thin wrapper around common_grammar_trigger with (de)serialization functions
@@ -330,6 +340,15 @@ server_tokens process_mtmd_prompt(
                                         const std::vector<raw_buffer> & files,
                                          const mtmd_helper_init_opt & init_opt,
                                           bool is_placeholder = false);
+
+// same as process_mtmd_prompt(), but takes the prompt of the chat session
+// only the session's media marker is replaced by files, other markers are normal text
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder = false);
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);

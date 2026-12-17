@@ -61,8 +61,9 @@ struct server_prompt {
     // has_new_tokens: the new prompt is longer than n_prefix
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
+    // full_seq_only: the memory cannot remove a part of a sequence, a checkpoint is matched by its token count
     // n_past == 0 without a checkpoint means that nothing can be reused
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool full_seq_only = false) const;
 };
 
 struct server_prompt_data {
@@ -223,6 +224,13 @@ struct server_slot_info {
     const server_prompt * prompt = nullptr;
 
     int32_t n_ctx = 0;
+
+    // a state save/restore is in flight, the slot must not be selected
+    bool is_io_busy = false;
+
+    bool is_busy() const {
+        return is_processing || is_io_busy;
+    }
 };
 
 struct server_slot_plan {
