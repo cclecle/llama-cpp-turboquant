@@ -398,6 +398,11 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // positionally split cache (-nckvc): raw covers the device cells [0, n_kv_dev), raw_host the host cells [n_kv_dev, n_kv)
+    // raw_host is nullptr until the cells in use reach the host bank; rows is never used with a split cache
+    ggml_tensor * raw_host = nullptr;
+    uint32_t      n_kv_dev = 0;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -437,8 +442,15 @@ public:
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_v_idxs() const { return self_v_idxs; }
 
+    // the host bank of a positionally split cache (-nckvc). null when the cache is not split
+    ggml_tensor * get_k_idxs_host() const { return self_k_idxs_host; }
+    ggml_tensor * get_v_idxs_host() const { return self_v_idxs_host; }
+
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+
+    ggml_tensor * self_k_idxs_host = nullptr;
+    ggml_tensor * self_v_idxs_host = nullptr;
 
     llm_attn_mask self_attn_mask;
 
@@ -453,6 +465,28 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
+};
+
+// derived kq mask (ggml_flash_attn_ext_add_kq_derived): the compact state that replaces one kq mask
+// in the flash attention ops, when the mask is derivable for the batch. Owned apart from the attention
+// input, so every attention input type gets it; unallocated (not filled) when nothing reads it.
+class llm_graph_input_kq_derived : public llm_graph_input_i {
+public:
+    llm_graph_input_kq_derived(const llama_kv_cache_context * mctx, bool causal_attn, uint32_t cell_first) :
+        mctx(mctx), causal_attn(causal_attn), cell_first(cell_first) {}
+    ~llm_graph_input_kq_derived() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    // prefill-shaped batches only, whose graphs change shape with the KV length anyway: not reused
+    // (this also keeps the stored memory context from going stale)
+
+    ggml_tensor * cell = nullptr; // I32 [2, n_kv]    {pos, yx} per cell
+    ggml_tensor * tok  = nullptr; // I32 [n_batch, 3] {lo, hi, yx} per token
+
+    const llama_kv_cache_context * mctx;
+    const bool     causal_attn;
+    const uint32_t cell_first;
 };
 
 // V-less input for the KV cache
@@ -478,7 +512,11 @@ public:
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
 
-    ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+    // host bank when the cache is positionally split (-nckvc)
+    ggml_tensor * get_k_idxs_host() const { return self_k_idxs_host; }
+
+    ggml_tensor * self_k_idxs      = nullptr; // I64 [n_batch]
+    ggml_tensor * self_k_idxs_host = nullptr;
 
     llm_attn_mask self_attn_mask;
 
@@ -591,10 +629,18 @@ public:
     ggml_tensor * get_k_idxs_swa() const { return self_k_idxs_swa; }
     ggml_tensor * get_v_idxs_swa() const { return self_v_idxs_swa; }
 
+    // host bank of the base cache when it is positionally split (-nckvc). the SWA cache is
+    // never split, so it has no host half
+    ggml_tensor * get_k_idxs_host() const { return self_k_idxs_host; }
+    ggml_tensor * get_v_idxs_host() const { return self_v_idxs_host; }
+
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+
+    ggml_tensor * self_k_idxs_host = nullptr;
+    ggml_tensor * self_v_idxs_host = nullptr;
 
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
@@ -630,8 +676,13 @@ public:
     ggml_tensor * get_k_idxs()     const { return self_k_idxs; }
     ggml_tensor * get_k_idxs_swa() const { return self_k_idxs_swa; }
 
+    // host bank of the base cache when it is positionally split (-nckvc)
+    ggml_tensor * get_k_idxs_host() const { return self_k_idxs_host; }
+
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
+
+    ggml_tensor * self_k_idxs_host = nullptr;
 
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
@@ -1198,6 +1249,9 @@ struct llm_graph_context {
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
+    // kq masks that have a derived form in this graph: mask -> {cell, tok}
+    mutable std::map<const ggml_tensor *, std::pair<ggml_tensor *, ggml_tensor *>> kq_derived;
+
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
 
@@ -1229,6 +1283,11 @@ struct llm_graph_context {
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // register the derived form of the masks of attn_mask (raw, raw_host) when this batch allows it
+    void build_attn_inp_kq_derived(
+            const llm_attn_mask & attn_mask,
+            const llama_kv_cache_context * mctx) const;
 
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
@@ -1376,6 +1435,9 @@ struct llm_graph_context {
     // attention
     //
 
+    // k_host/v_host hold one view per stream of the host bank of a positionally split KV cache,
+    // and kq_mask_host the matching mask. empty for the ordinary single-range path
+    // the split path needs flash attention and does not support kv_rows, bias or n_kv_max
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
@@ -1390,7 +1452,10 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            const std::vector<ggml_tensor *> & k_host = {},
+            const std::vector<ggml_tensor *> & v_host = {},
+            ggml_tensor * kq_mask_host = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

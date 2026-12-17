@@ -38,8 +38,15 @@ struct llama_cparams {
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
     bool offload_kqv;
+
+    // number of layers whose KV cache is kept in host RAM instead of VRAM (0 = all on device)
+    uint32_t n_cpu_kv_layers;
+
+    // number of trailing cells per stream whose KV is kept in host RAM instead of VRAM (0 = all on device)
+    uint32_t n_cpu_kv_cells;
     bool flash_attn;
     bool auto_fa;
+    bool kq_mask_derived;    // derive the kq mask in flash attention instead of materializing it
     bool fused_dsv4_hc_pre;
     bool fused_dsv4_hc_comb;
     bool fused_dsv4_hc_post;

@@ -4,6 +4,8 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <cinttypes>
 #include <cstring>
 
@@ -185,7 +187,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+    // a draft file with this key holds the MTP block alone, the context takes token_embd and output from the target model
+    bool shared_target = false;
+    ml.get_key(LLM_KV_NEXTN_SHARED_TARGET_TENSORS, shared_target, false);
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, shared_target ? TENSOR_NOT_REQUIRED : 0);
 
     // there is no output_norm: the final hyper-connection mixer carries it
     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
@@ -195,7 +201,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
     if (has_lm_head()) {
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-        if (output == NULL) {
+        if (output == NULL && (tok_embd != NULL || !shared_target)) {
             output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
         }
     }
@@ -625,9 +631,25 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
 
+    ggml_tensor * w_tok_embd = model.tok_embd;
+    ggml_tensor * w_output   = model.output;
+    if (w_tok_embd == nullptr || w_output == nullptr) {
+        // the draft file holds the MTP block alone: use the token embeddings and the output of the target model
+        GGML_ASSERT(cparams.ctx_other != nullptr);
+        const auto * model_other = llama_get_model(cparams.ctx_other);
+        w_tok_embd = w_tok_embd ? w_tok_embd : model_other->tok_embd;
+        w_output   = w_output   ? w_output   : model_other->output;
+
+        const int64_t n_vocab = model.vocab.n_tokens();
+        if (w_tok_embd == nullptr || w_tok_embd->ne[0] != n_embd || w_tok_embd->ne[1] != n_vocab ||
+            w_output   == nullptr || w_output->ne[0]   != n_embd || w_output->ne[1]   != n_vocab) {
+            throw std::runtime_error("qwen4exp MTP: the target model has no token_embd and output of the shape the draft needs");
+        }
+    }
+
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        tok_embd = ggml_get_rows(ctx0, w_tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -644,7 +666,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
 
     llm_graph_input_kpool * inp_kpool = nullptr;
-    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
+    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
         inp_kpool = build_inp_kpool(mctx_hyb);
@@ -653,8 +675,22 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    // Qwen4 (MTP block in the model file): one RMS over the whole hc*n_embd residual, as in the reference MTP.
+    // Qwen3.8 Flash-Next (an MTP file of its own, head borrowed from the target): RMS per hc stream, the full-width
+    // norm accepts fewer drafts there (3.21 -> 3.08 tok/step, same text). LLAMA_QWEN4EXP_MTP_HNORM=full|stream forces one.
+    static const int hnorm_mode = [] {
+        const char * env = getenv("LLAMA_QWEN4EXP_MTP_HNORM");
+        return env == nullptr ? 0 : strcmp(env, "full") == 0 ? 1 : strcmp(env, "stream") == 0 ? 2 : 0;
+    }();
+    const bool hnorm_per_stream = hnorm_mode == 2 || (hnorm_mode == 0 && (model.tok_embd == nullptr || model.output == nullptr));
+    ggml_tensor * h_norm = nullptr;
+    if (hnorm_per_stream) {
+        h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens),
+                ggml_reshape_2d(ctx0, layer.nextn.hnorm, n_embd, hc), nullptr, LLM_NORM_RMS, il);
+    } else {
+        h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    }
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
@@ -691,7 +727,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_lora_mm(w_output, cur);
+    // a single-token draft only needs its argmax, the backend may rank the vocabulary coarsely and compute the best rows exactly
+    if (model.output == nullptr && n_tokens == 1 && cur->op == GGML_OP_MUL_MAT && cur->src[0] == w_output && cur->src[2] == nullptr && cur->src[3] == nullptr) {
+        ggml_mul_mat_set_hint(cur, GGML_HINT_ARGMAX_ONLY);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

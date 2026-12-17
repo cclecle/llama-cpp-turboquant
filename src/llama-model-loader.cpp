@@ -1229,6 +1229,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             int max_n_tensors = n_tensors;
             max_n_tensors += 1;                   // duplicated output tensor
             max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
+            // MoE promotion holes and facade twins: up to 4 facade tensors per layer (fused or
+            // split expert layouts) plus the promotion hole pairs. Qwen3.5's 49 layers x 3
+            // tensors overflowed the old flat 128 and the null tensor crashed the load.
+            max_n_tensors += hparams.n_layer()*4 + 128;
             if (files.empty()) {
                 max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
             }
@@ -1406,6 +1410,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         }
                     } else {
                         buft = overrides->buft;
+                        // under tensor parallelism the layer lives on a meta device: a per-device override (e.g. ROCm0_UVA) means the matching meta buffer type
+                        ggml_backend_dev_t layer_dev = buft_list->front().first;
+                        if (ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_META && ggml_backend_dev_type(ggml_backend_buft_get_device(buft)) != GGML_BACKEND_DEVICE_TYPE_META) {
+                            ggml_backend_buffer_type_t meta_buft = ggml_backend_meta_buffer_type_from_simple(layer_dev, buft);
+                            if (meta_buft != nullptr) {
+                                buft = meta_buft;
+                            }
+                        }
                     }
 
                     LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
@@ -1920,6 +1932,17 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // the tensor now lives in its own buffer: drop our mappings of its file pages right away instead of at
+                // the end of the load. A model near the RAM size (Qwen3.5-122B tiered: 94 GB file + a 54 GB pinned
+                // cold block on 123 GB) otherwise keeps every copied page mapped and the load crawls through reclaim
+                // and compaction (6 min 50 s). The pages stay in the page cache. LLAMA_MMAP_RELEASE=0 keeps them.
+                static const bool release = [] {
+                    const char * env = getenv("LLAMA_MMAP_RELEASE");
+                    return env == nullptr || atoi(env) != 0;
+                }();
+                if (release) {
+                    mapping->release_fragment(weight->offs, weight->offs + n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
