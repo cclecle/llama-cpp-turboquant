@@ -52,6 +52,42 @@ Supported EAGLE-3 draft models include:
 
 For the full and up-to-date list of supported models, see #18039.
 
+### EAGLE-1/2 (`draft-eagle`)
+
+EAGLE-1/2 is an earlier EAGLE variant with a **different graph** from EAGLE-3, so it uses its own
+architecture (`eagle`) and speculative type (`draft-eagle`). The draft is a small stack of ordinary
+transformer decoder layers whose input, at each position, is `fc(concat(token_embedding, h))` where
+`h` is the target model's **post-final-norm** hidden state for the previous token (EAGLE-3 instead
+fuses three extracted target layers through a separate encoder). The draft ships neither token
+embeddings nor an `lm_head`; both are shared from the target model at runtime, so the draft and
+target must use the same tokenizer and hidden size.
+
+The reference release is Mistral's, shipped in the Mistral consolidated format (`params.json` +
+`consolidated.safetensors`, FP8 weights, no `config.json`). Convert it with `--mistral-format`; the
+tokenizer and `lm_head` come from the target at load time, so a chat template is not needed:
+
+```bash
+python convert_hf_to_gguf.py mistralai/Mistral-Medium-3.5-128B-EAGLE \
+    --mistral-format --disable-mistral-community-chat-template \
+    --outtype f16 --outfile Mistral-Medium-3.5-128B-EAGLE-f16.gguf
+llama-quantize Mistral-Medium-3.5-128B-EAGLE-f16.gguf Mistral-Medium-3.5-128B-EAGLE-Q4_K_M.gguf Q4_K_M
+
+llama-server -m Mistral-Medium-3.5-128B.gguf \
+    -md Mistral-Medium-3.5-128B-EAGLE-Q4_K_M.gguf \
+    --spec-type draft-eagle --spec-draft-n-max 8
+```
+
+Notes:
+
+- A Q4_K_M draft head is ~1.8 GB and shares the target's embeddings/`lm_head`, so it fits alongside
+  a large target. Acceptance is best on predictable content (code); prose is the worst case.
+- Under `--split-mode tensor`, pass `--spec-draft-device` only if you want the draft on specific
+  GPUs - otherwise it inherits the target's `--device` and splits across the same GPUs.
+
+Supported EAGLE-1/2 draft models include:
+
+- [mistralai/Mistral-Medium-3.5-128B-EAGLE](https://huggingface.co/mistralai/Mistral-Medium-3.5-128B-EAGLE)
+
 ### DFlash (`draft-dflash`)
 
 DFlash produces an entire block of draft tokens in a single forward pass (block diffusion) and
@@ -287,7 +323,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-eagle|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|draft-mtp-adaptive|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -310,9 +346,21 @@ Use exactly one of these options:
 --spec-draft-n-min                      N
                                         minimum number of draft tokens to use for speculative decoding (default: 0)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MIN)
---spec-draft-n-ubatch                   N
+--spec-draft-n-min-adaptive             N
+                                        minimum adaptive MTP draft depth; the depth never drops below it (the default cold start is three steps below --spec-draft-n-max, bounded by this floor) (default: 3)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE)
+--spec-draft-n-start                    N
+                                        initial adaptive MTP draft depth: the first verify round of each generation starts here instead of the default cold start.  Clamped to [--spec-draft-n-min-adaptive, --spec-draft-n-max].  Use it to start deeper when the workload settles high (e.g. verbatim recall) or shallower for a short generation at a deep context, where a wide verify batch costs more.  Unset: three steps below the ceiling, bounded by the floor.
+                                        (env: LLAMA_ARG_SPEC_DRAFT_N_START)
+--spec-draft-n-ubatch, --spec-draft-ubatch-size  N
                                         physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
+--spec-draft-kv-offload, -kvod, --kv-offload-draft  <0|1>
+                                        keep the draft model's KV cache in VRAM, independently of --no-kv-offload/-nckvl (default: 1)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_KV_OFFLOAD)
+--spec-draft-cpu-kv-cells               on|off
+                                        also apply --n-cpu-kv-cells to the draft KV cache; if the draft context does not fit with the split, it is created again with a resident KV (default: off)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_CPU_KV_CELLS)
 --spec-draft-p-split, --draft-p-split   P
                                         speculative decoding split probability (default: 0.10)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT)
@@ -430,11 +478,13 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `none` | No speculative decoding (default) |
 | `draft-simple` | Use a simple draft model for speculation |
 | `draft-eagle3` | Use an EAGLE-3 draft model that reads the target's hidden states |
+| `draft-eagle` | Use an EAGLE-1/2 draft model that reads the target's final hidden state |
 | `draft-dflash` | Use a DFlash block-diffusion draft model that emits a block per step (also DFlash2, DSpark and LiliCorr drafts, resolved from the model) |
 | `draft-dflash2` | Use a DFlash2 draft model (DFlash + local convolution + candidate selector) |
 | `draft-dspark` | Use a DSpark draft model (DFlash backbone + semi-autoregressive Markov head) |
 | `draft-lilicorr` | Use a LiliCorr draft model (DFlash + candidate scorer conditioned on the target's hidden state) |
 | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
+| `draft-mtp-adaptive` | Use MTP heads from the main model with an adaptive draft depth that tracks the current acceptance rate |
 | `ngram-cache` | Use n-gram cache lookup |
 | `ngram-simple` | Use simple n-gram pattern matching |
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |

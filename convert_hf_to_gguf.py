@@ -135,6 +135,10 @@ def parse_args() -> argparse.Namespace:
         help="Exclude the per-layer embedding table while retaining its metadata. Load the table separately with --shard (alias: --ple).",
     )
     parser.add_argument(
+        "--mtp-shared-embd", action="store_true",
+        help="With --mtp, leave the token embeddings, output norm and LM head out of the draft and take them from the target model at load time. Much smaller draft, but it needs a llama.cpp new enough to read it.",
+    )
+    parser.add_argument(
         "--dspark", action="store_true",
         help="Export only the DeepSeek-V4, Mistral Large 4 or Inkling 2 DSpark draft tensors as a separate GGUF.",
     )
@@ -275,8 +279,13 @@ def main() -> None:
             from conversion.mistral import MistralMoeModel
             model_class = MistralMoeModel
         else:
-            from conversion.mistral import MistralModel
-            model_class = MistralModel
+            from conversion.mistral import MistralEagleModel, MistralModel
+            # an EAGLE draft head has the same params.json shape as a normal model;
+            # the `eagle_linear` fusion tensor is what tells them apart.
+            if MistralEagleModel.is_eagle_checkpoint(dir_model):
+                model_class = MistralEagleModel
+            else:
+                model_class = MistralModel
 
         if sum((args.mtp, args.no_mtp, args.dspark)) > 1:
             logger.error("--mtp, --no-nextn, and --dspark are mutually exclusive")
@@ -310,6 +319,12 @@ def main() -> None:
                 model_class.no_mtp = True
             if args.mtp:
                 model_class.mtp_only = True
+
+        if args.mtp_shared_embd:
+            if not args.mtp:
+                logger.error("--mtp-shared-embd only applies together with --mtp")
+                sys.exit(1)
+            model_class.mtp_shared_embd = True
 
         model_instance = model_class(dir_model, output_type, fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
