@@ -2188,6 +2188,9 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
     return size;
 }
 
+// reserves done by ggml_backend_sched_alloc_splits (GGML_SCHED_TIMING)
+static thread_local int64_t ggml_backend_sched_n_reserve = 0;
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2205,6 +2208,18 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
                 break;
             }
         }
+    }
+
+    // the allocator keeps plans per graph shape and reuses one only under the same node/leaf backend assignment
+    {
+        uint64_t key = 1469598103934665603ULL; // FNV-1a
+        for (int i = 0; i < sched->graph.n_nodes; i++) {
+            key = (key ^ (uint32_t) sched->node_backend_ids[i]) * 1099511628211ULL;
+        }
+        for (int i = 0; i < sched->graph.n_leafs; i++) {
+            key = (key ^ (uint32_t) sched->leaf_backend_ids[i]) * 1099511628211ULL;
+        }
+        ggml_gallocr_set_plan_key(sched->galloc, key);
     }
 
     // allocate graph
@@ -2231,6 +2246,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
 
+        ggml_backend_sched_n_reserve++;
+        {
+            static const bool log_reason = getenv("GGML_SCHED_TIMING") != nullptr;
+            static int n_logged = 0;
+            if (log_reason && n_logged < 80) {
+                n_logged++;
+                GGML_LOG_WARN("sched reserve: %s%s\n", backend_ids_changed ? "backend ids changed; " : "", ggml_gallocr_realloc_reason());
+            }
+        }
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
@@ -2705,10 +2729,33 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
+    const int64_t t0 = ggml_time_us();
     ggml_backend_sched_split_graph(sched, graph);
+    const int64_t t1 = ggml_time_us();
 
+    const int64_t n_reserve0 = ggml_backend_sched_n_reserve;
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
+    }
+
+    // GGML_SCHED_TIMING=N: every N calls, the host time of the graph split and of the allocation, and how often the
+    // allocation had to reserve (re-plan the compute buffers) because the graph did not fit the previous plan
+    static const int timing_every = [] {
+        const char * env = getenv("GGML_SCHED_TIMING");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    if (timing_every > 0) {
+        static int64_t calls = 0, sum_split = 0, sum_alloc = 0, reserves = 0, sum_nodes = 0;
+        calls++;
+        sum_split += t1 - t0;
+        sum_alloc += ggml_time_us() - t1;
+        reserves  += ggml_backend_sched_n_reserve - n_reserve0;
+        sum_nodes += graph->n_nodes;
+        if (calls % timing_every == 0) {
+            GGML_LOG_WARN("sched timing: %d calls, per call: %.0f nodes, us: split %.0f, alloc %.0f; reserves %.1f%%\n",
+                (int) calls, (double) sum_nodes/calls, (double) sum_split/calls, (double) sum_alloc/calls, 100.0*reserves/calls);
+            calls = sum_split = sum_alloc = reserves = sum_nodes = 0;
+        }
     }
 
     sched->is_alloc = true;
