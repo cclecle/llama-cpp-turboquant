@@ -276,6 +276,139 @@ static __global__ void mm_ids_helper(
         = {expert, col_low, col_high, /*padding =*/ 0};
 }
 
+// The same maps for large batches: nwaves warps per expert, warp w scans the w-th contiguous range of tokens.
+// The ranges are merged in order, so every output is the one of mm_ids_helper. The store holds one entry per token.
+template <int n_expert_used_template, ggml_type type_dst, int nwaves>
+__launch_bounds__(nwaves*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mm_ids_helper_waves(
+        const int32_t * __restrict__ ids,
+        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        const int n_tokens, const int nchannels_y, const uint3 tile_width,
+        const int si1, const int sis1, const bool write_inverse, const bool tiles_by_col,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst,
+        const int64_t stride_col_dst) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+    constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
+    constexpr int n_expert_used = n_expert_used_template;
+    constexpr int neu_padded    = mm_ids_pow2<n_expert_used_template>::value;
+    static_assert(n_expert_used > 0 && neu_padded <= warp_size && warp_size % neu_padded == 0, "bad n_expert_used");
+
+    // the blocks after the expert blocks zero the dst rows of the skipped slots, as in mm_ids_helper
+    if (int(blockIdx.x) > n_experts) {
+        const int nblocks = gridDim.x - n_experts - 1;
+        const int tid     = threadIdx.y*blockDim.x + threadIdx.x;
+        for (int it = blockIdx.x - n_experts - 1; it < n_tokens; it += nblocks) {
+            for (int iex = 0; iex < n_expert_used; ++iex) {
+                if (ids[it*si1 + iex] >= 0) {
+                    continue;
+                }
+                dst_t * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
+                for (int i = tid; i < nrows; i += nwaves*warp_size) {
+                    dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    const int expert = int(blockIdx.x) == n_experts ? -1 : int(blockIdx.x); // -1: the skipped slots
+    const int warp   = threadIdx.y;
+    const int lane   = threadIdx.x;
+    const int iex    = lane % neu_padded;
+
+    extern __shared__ char data_mm_ids_helper[];
+    mm_ids_helper_store * store = (mm_ids_helper_store *) data_mm_ids_helper;
+    __shared__ int s_prev[nwaves];
+    __shared__ int s_count[nwaves];
+
+    // warp w: tokens [t0, t1), its matches at store[t0 ...] (a token uses an expert at most once)
+    const int per_wave = (n_tokens + nwaves - 1) / nwaves;
+    const int t0 = min(n_tokens, warp*per_wave);
+    const int t1 = min(n_tokens, t0 + per_wave);
+
+    int nex_prev   = 0;
+    int it_compact = 0;
+
+    for (int it0 = t0; it0 < t1; it0 += n_unroll*warp_size/neu_padded) {
+#pragma unroll
+        for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
+            const int it = it0 + it1 + lane / neu_padded;
+            const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < t1 ?
+                ids[it*si1 + iex] : INT_MAX;
+
+            constexpr bool increment_nex_prev = true;
+            constexpr bool write_to_store     = true;
+            check_experts<increment_nex_prev, write_to_store>
+                (store + t0, nex_prev, it_compact, expert, it, iex, expert_found);
+        }
+    }
+
+    nex_prev = warp_reduce_sum<warp_size>(nex_prev);
+    if (lane == 0) {
+        s_prev[warp]  = nex_prev;
+        s_count[warp] = it_compact;
+    }
+    __syncthreads();
+
+    int nex_total = 0;
+    int base      = 0;
+    int count     = 0;
+#pragma unroll
+    for (int w = 0; w < nwaves; ++w) {
+        nex_total += s_prev[w];
+        base      += w < warp ? s_count[w] : 0;
+        count     += s_count[w];
+    }
+
+    for (int itc = lane; itc < it_compact; itc += warp_size) {
+        const mm_ids_helper_store store_it = store[t0 + itc];
+        const int it       = store_it.it();
+        const int iex_used = store_it.iex_used();
+        const int pos      = nex_total + base + itc;
+        ids_dst[pos] = it*n_expert_used + iex_used;
+        if (write_inverse) {
+            ids_src1[it*n_expert_used + iex_used] = pos;
+        } else {
+            ids_src1[pos] = it*sis1 + iex_used % nchannels_y;
+        }
+    }
+
+    if (warp != 0) {
+        return;
+    }
+
+    if (tiles_by_col) {
+        for (int i = lane; i < count; i += warp_size) {
+            const int col      = nex_total + i;
+            const int col_high = expert >= 0 && fastmodulo(i, tile_width) == 0 ? min(col + int(tile_width.z), nex_total + count) : col;
+            tile_spec[col] = {expert, col, col_high, /*padding =*/ 0};
+        }
+        return;
+    }
+
+    if (lane != 0) {
+        return;
+    }
+
+    int col_low  = nex_total;
+    int col_high = nex_total + min(int(tile_width.z), count);
+
+    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
+        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width) + max(expert, 0)]
+            = {expert, col_low, expert < 0 ? col_low : col_high, /*padding =*/ 0};
+
+        col_low  = col_high;
+        col_high = min(col_high + int(tile_width.z), nex_total + count);
+    }
+
+    if (expert < 0) {
+        return;
+    }
+
+    tile_spec[fastdiv(nex_total + count + tile_width.z - 1, tile_width) + expert]
+        = {expert, col_low, col_high, /*padding =*/ 0};
+}
+
 template <int n_expert_used_template, ggml_type type_dst>
 static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
@@ -297,12 +430,31 @@ static void launch_mm_ids_helper(
     // at most one zeroing block per SM, beyond that a block takes several tokens
     const int nblocks_zero = std::min(n_tokens, ggml_cuda_info().devices[id].nsm);
     const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
+    const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
+
+    // large batches: 8 warps per expert over contiguous token ranges (GGML_CUDA_MMID_WAVES=0: one warp)
+    static const bool waves_enabled = [] {
+        const char * env = getenv("GGML_CUDA_MMID_WAVES");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if constexpr (n_expert_used_template != 0) {
+        constexpr int nwaves = 8;
+        const size_t nbytes_waves = n_tokens * sizeof(mm_ids_helper_store);
+        if (waves_enabled && n_tokens >= 64*nwaves && nbytes_waves <= smpbo) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper_waves<n_expert_used_template, type_dst, nwaves>), smpbo);
+            const dim3 block_size_waves(warp_size, nwaves, 1);
+            mm_ids_helper_waves<n_expert_used_template, type_dst, nwaves><<<num_blocks, block_size_waves, nbytes_waves, stream>>>
+                (ids, ids_src1, ids_dst, tile_spec, n_tokens, nchannels_y, tile_width_fd, si1, sis1, write_inverse, tiles_by_col,
+                 dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
+            return;
+        }
+    }
+
     const dim3 block_size(warp_size, 1, 1);
     const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
     const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), n_tokens * sizeof(mm_ids_helper_store));
     const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
     const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
-    const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
     mm_ids_helper<n_expert_used_template, type_dst><<<num_blocks, block_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store, tiles_by_col,
          dst, n_experts, nrows, stride_channel_dst, stride_col_dst);

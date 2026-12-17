@@ -93,6 +93,13 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// silu(scale*x + bias), the SCALE -> SILU chain
+void ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * unary_node);
+
+void ggml_cuda_op_scale_view_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, const ggml_tensor * view_node, ggml_tensor * unary_node);
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {

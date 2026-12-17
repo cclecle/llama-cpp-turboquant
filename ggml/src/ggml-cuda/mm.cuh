@@ -29,6 +29,9 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+    // tiered experts (moe-tiered.cuh): per-expert base addresses of x / gate for MUL_MAT_ID, used instead of x + expert*stride_channel_x
+    const void * const * x_table = nullptr;
+    const void * const * gate_table = nullptr;
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

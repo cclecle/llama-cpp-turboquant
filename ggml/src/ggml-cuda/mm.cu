@@ -9,6 +9,9 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "argmax-head.cuh"
+#include "moe-tiered.cuh"
+#include "sgemm.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -439,6 +442,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }
+    if (dst->type == GGML_TYPE_F32 && ggml_cuda_should_use_argmax_head(src0, src1, dst, ggml_cuda_info().devices[ctx.device].cc)) {
+        ggml_cuda_mul_mat_argmax_head(ctx, src0, src1, dst);
+        return false;
+    }
 
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
@@ -516,6 +523,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
             return weight_scale != nullptr;
         }
+    }
+    if (dst->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_sgemm(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_sgemm(ctx, src0, src1, dst);
+        return false;
     }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
@@ -712,7 +723,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         src0_slice.nb[3]    = src0_slice.nb[2];
         src0_slice.op       = GGML_OP_VIEW;
         src0_slice.view_src = dst->src[0]; // non-const pointer to src0
-        src0_slice.data     = (char *) src0->data + i02*nb02;
+        src0_slice.data     = ggml_cuda_tiered_table(src0) ? (char *) ggml_cuda_tiered_expert(src0, i02) : (char *) src0->data + i02*nb02;
+        src0_slice.extra    = nullptr; // the slice is one plain expert matrix
 
         ggml_tensor src1_slice;
         memset(&src1_slice, 0, sizeof(src1_slice));

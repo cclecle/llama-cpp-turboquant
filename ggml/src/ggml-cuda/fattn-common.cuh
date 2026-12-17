@@ -45,6 +45,64 @@ static __device__ __forceinline__ float fattn_normalize(float value, float rowsu
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
 }
 
+// derived kq mask (ggml_flash_attn_ext_add_kq_derived): the mask tensor is absent, the kernel derives each mask value from cell = {pos, yx} per KV cell and tok = {lo[n_tok], hi[n_tok], yx[n_tok]} per Q row.
+// Only the MMA and the tile kernels implement it.
+struct kq_derived_t {
+    const int * cell;
+    const int * tok;
+    int         n_tok;
+};
+
+static inline bool ggml_cuda_fattn_kq_derived(const ggml_tensor * dst) {
+    return dst->src[9] != nullptr;
+}
+
+// a mask shared by the Q heads of a K/V head: a packed mask without a head dimension, or the derived form
+static inline bool ggml_cuda_fattn_has_shared_mask(const ggml_tensor * dst) {
+    return (dst->src[3] != nullptr && dst->src[3]->ne[2] == 1) || ggml_cuda_fattn_kq_derived(dst);
+}
+
+// RDNA4 verify band: head 256, 5 to 8 Q heads per K/V head, 2 to 8 queries.
+// The tile kernel folds only 2 heads there and reads K/V once per head pair. The WMMA kernel takes the GQA group in ncols2 = 8.
+// Each output tile gets a fixed number of blocks, more than fit at once: a block is bandwidth-bound.
+// GGML_HIP_FA_BAND_WMMA=0: the tile kernel. GGML_HIP_FA_BAND_WMMA_SPLIT: blocks per output tile, default one per CU.
+static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst, const bool gqa_opt) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_FA_BAND_WMMA");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || !gqa_opt || !GGML_CUDA_CC_IS_RDNA4(cc) || !amd_wmma_available(cc)) {
+        return false;
+    }
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    // not with a bias, K/V rows or the log-sum-exp output
+    if (dst->src[4] || dst->src[5] || dst->src[8]) {
+        return false;
+    }
+
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+
+    return Q->ne[1] >= 2 && Q->ne[1] <= 8 && Q->ne[3] == 1 && Q->ne[0] == 256 && V->ne[0] == 256 &&
+        gqa_ratio > 4 && gqa_ratio <= 8 && ggml_get_op_params_f32(dst, 2) == 0.0f;
+}
+
+static inline int ggml_cuda_fattn_band_wmma_split() {
+    static const int split = [] {
+        const char * env = getenv("GGML_HIP_FA_BAND_WMMA_SPLIT");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return split;
+}
+
+static __device__ __forceinline__ bool kq_derived_visible(
+        const int pos, const int yx, const int lo, const int hi, const int yx_t) {
+    return pos >= lo && (pos < hi || (pos == hi && (unsigned) yx <= (unsigned) yx_t));
+}
+
 using fattn_kernel_t = void (*)(
         const float2 * __restrict__ Q,
         const char   * __restrict__ K,
@@ -68,7 +126,8 @@ using fattn_kernel_t = void (*)(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias);
+        const fattn_bias_indexed bias,
+        const kq_derived_t kq_derived); // cell == nullptr unless the mask is derived
 
 template <typename T_src, typename T_dst>
 using fattn_load_tile_t = void (*)(
@@ -739,8 +798,12 @@ static __global__ void flash_attn_stream_k_fixup_general(
 template <int ncols1>
 void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
 
+// the same for the derived kq mask (single sequence)
+template <int ncols1>
+void launch_fattn_derived_to_KV_max(const ggml_cuda_kernel_launch_params & params, const kq_derived_t & kq, int * KV_max, int ne30);
+
 template <int DV>
-void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
+void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, float * dst_lse, int parallel_blocks);
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
@@ -779,6 +842,22 @@ void launch_fattn(
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
     GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+
+    // derived kq mask (ggml_flash_attn_ext_add_kq_derived), not combined with kv_rows, a bias or the sparse path
+    const ggml_tensor * kq_cell = dst->src[9];
+    const ggml_tensor * kq_tok  = dst->src[10];
+    GGML_ASSERT(!kq_cell || (!mask && kq_tok && kq_tok->ne[0] == Q->ne[1] && Q->ne[3] == 1));
+    GGML_ASSERT(!kq_cell || (!kv_rows && !bias_indexed && !use_sparse));
+    const kq_derived_t kq_derived = {
+        kq_cell ? (const int *) kq_cell->data : nullptr,
+        kq_cell ? (const int *) kq_tok->data  : nullptr,
+        kq_cell ? (int) kq_tok->ne[0]         : 0,
+    };
+
+    // The log-sum-exp output is written by the combine kernel, the stream-k kernels do not go through it.
+    const ggml_tensor * lse = dst->src[8];
+    const bool need_lse = lse != nullptr;
+    GGML_ASSERT(!need_lse || !stream_k);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -935,6 +1014,18 @@ void launch_fattn(
         CUDA_CHECK(cudaGetLastError());
     }
 
+    // same scan for the derived kq mask
+    if (!use_sparse && kq_derived.cell && K->ne[1] % FATTN_KQ_STRIDE == 0 && Q->ne[1] >= 1024) {
+        const dim3 blocks_num_KV_max(ntiles_x, 1, 1);
+        const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
+
+        KV_max.alloc(ntiles_x);
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+        launch_fattn_derived_to_KV_max<ncols1>(launch_params,
+            kq_derived, KV_max.ptr, int(K->ne[1] / FATTN_KQ_STRIDE));
+        CUDA_CHECK(cudaGetLastError());
+    }
+
     // K/V are shared by all slices when read through kv_rows
     if (kv_rows) {
         nb13 = 0;
@@ -971,8 +1062,10 @@ void launch_fattn(
             return tiles_efficiency_percent < 75;
         };
 
-        const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        const bool band_wmma    = ncols1 == 2 && ncols2 == 8 && ggml_cuda_fattn_band_wmma_applies(cc, KQV, true);
+        const int  band_split   = ggml_cuda_fattn_band_wmma_split() > 0 ? ggml_cuda_fattn_band_wmma_split() : nsm;
+        const int  max_blocks   = band_wmma ? band_split*ntiles_dst : max_blocks_per_sm*nsm;
+        const bool use_stream_k = band_wmma || should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
@@ -1001,13 +1094,16 @@ void launch_fattn(
         // parallel_blocks must not be larger than what the tensor size allows:
         parallel_blocks = std::min(parallel_blocks, ntiles_KV);
 
+        // ntiles_dst depends on Q->ne[1]: pick the KV split as if n_q == 1 for all small batches, so decode and spec-verify batches sum the same partials and give the same logits.
+        const int ntiles_dst_eff = Q->ne[1] <= 8 ? ntiles_z_gqa * K->ne[2] * Q->ne[3] : ntiles_dst;
+
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
+            const int nblocks_total = ntiles_dst_eff * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 
@@ -1027,7 +1123,7 @@ void launch_fattn(
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
 
-        if (parallel_blocks > 1) {
+        if (parallel_blocks > 1 || need_lse) {
             dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
             dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
         }
@@ -1065,7 +1161,7 @@ void launch_fattn(
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+        !stream_k && (parallel_blocks > 1 || need_lse) ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
@@ -1080,7 +1176,8 @@ void launch_fattn(
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0},
+        kq_derived
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -1120,14 +1217,14 @@ void launch_fattn(
                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
         }
-    } else if (parallel_blocks > 1) {
+    } else if (parallel_blocks > 1 || need_lse) {
         const dim3 block_dim_combine(DV, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
         launch_fattn_combine_results<DV>(launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, need_lse ? (float *) lse->data : nullptr, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
 }
