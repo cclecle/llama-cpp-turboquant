@@ -42,4 +42,6 @@ Logs on the rig: `/mnt/cache/bench/v31val`.
   (ggml.h / ggml.c / llama-context.cpp) is removed, no behaviour change.
 
 ## Open
-- Flash-Next :HQ:S loads take 4-7 min while the Qwen4 files are locked (page cache too small, weights read from disk).
+- The 4-7 min Flash-Next :HQ:S loads exist only in v35-locked.sh, which keeps the Qwen4 files locked on purpose. In
+  production the proxy releases the single-GPU lock before an exclusive load. Unverified: on 2026-12-08 the pre-unload KV
+  save timed out (120 s) and the lock seemed still held; check that the proxy drops it after such a timeout.
