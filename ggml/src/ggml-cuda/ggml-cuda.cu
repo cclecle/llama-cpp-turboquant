@@ -4142,6 +4142,15 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
+    // GGML_CUDA_DISABLE_OPS=<op>,<op>: refuse these ops, the scheduler runs them elsewhere (to find a faulty kernel in a real graph)
+    static const std::string disabled_ops = [] {
+        const char * env = getenv("GGML_CUDA_DISABLE_OPS");
+        return env ? "," + std::string(env) + "," : std::string();
+    }();
+    if (!disabled_ops.empty() && disabled_ops.find("," + std::string(ggml_op_desc(op)) + ",") != std::string::npos) {
+        return false;
+    }
+
     // check if all the sources are allocated on this device
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] && op->src[i]->buffer && (ggml_backend_buft_is_cuda(op->src[i]->buffer->buft) || ggml_backend_buft_is_cuda_uva(op->src[i]->buffer->buft))) {

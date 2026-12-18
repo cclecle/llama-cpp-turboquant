@@ -9519,6 +9519,34 @@ struct test_top_k : public test_case {
     }
 };
 
+// top_k over the rows of a sparse attention indexer in a prefill ubatch: row r has n_live + r finite scores
+// (many exactly 0, as after a ReLU) then -inf (causal mask, unused cells); only the picked values are compared
+struct test_top_k_causal : public test_top_k {
+    const int64_t n_live;
+
+    test_top_k_causal(std::array<int64_t, 4> ne, int k, int64_t n_live)
+        : test_top_k(GGML_TYPE_F32, ne, k, true), n_live(n_live) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",causal=" + std::to_string(n_live);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        std::uniform_real_distribution<float> dis(0.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0], -INFINITY);
+                const int64_t live = std::min<int64_t>(n_live + r, t->ne[0]);
+                for (int64_t i = 0; i < live; i++) {
+                    data[i] = dis(rng) < 0.6f ? 0.0f : dis(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
 // top_k over rows like log-probabilities: distinct negative values, fewer
 // than k +inf (none for k = 1, so the expected indices are unique) and many
 // -inf (masked tokens)
@@ -11714,7 +11742,8 @@ struct test_flash_attn_ext : public test_case {
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
         ggml_flash_attn_ext_set_sinks(out, s);
-        ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        // n_kv_max < 0: a mask with -n_kv_max cells per row for a dense op (the top-k mask of an indexer)
+        ggml_flash_attn_ext_set_n_kv_max(out, std::max<int64_t>(n_kv_max, 0));
         ggml_prec_set_acc(out, prec);
         ggml_set_name(out, "out");
 
@@ -11741,8 +11770,8 @@ struct test_flash_attn_ext : public test_case {
                         }
                     }
                     ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
-                } else if (n_kv_max > 0) {
-                    init_tensor_kq_mask_sparse(t, n_kv_max);
+                } else if (n_kv_max != 0) {
+                    init_tensor_kq_mask_sparse(t, std::abs(n_kv_max));
                 } else {
                     init_tensor_kq_mask(t);
                 }
@@ -14073,6 +14102,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 16, 0, false, 32));
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 0, 0, 64, 0, false, 7, 1, 3));
         test_cases.emplace_back(new test_top_k_mask(type, 4096, 0, 0, 2048, 0, false, 5));
+        test_cases.emplace_back(new test_top_k_mask(type, 3072, 0, 0, 2048, 0, false, 512));
         // one row, no blocks, fewer than 128 picks: no read past the pick list
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 0, 0, 16, 3, false, 1));
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 40, 0, true, 1));
@@ -15707,6 +15737,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 31, 509, 2051, {1, 1}, {1, 1}));
+    // the NemoChonk attention: 16 Q heads on one K/V head of 256, a prefill ubatch over a cache past the top-k
+    for (int nb : { 128, 256, 512 }) {
+        for (int64_t n_kv_max : { 0, -2048 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, 3072, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, n_kv_max));
+        }
+    }
+    // very many columns with a tiny ne10: rocBLAS 7.2 SGEMM returns wrong results from about 600000 columns
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 600000, 3, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 5, 600000, 3, {1, 1}, {1, 1}));
+    // the NemoChonk indexer projections: few output rows, prefill ubatches
+    for (int n : { 128, 256, 512 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 4,   n, 3072, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 128, n, 3072, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, n, 3072, {1, 1}, {1, 1}));
+        // the hyper-connection read: 3 streams mixed into one, every element of the ubatch is a column
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 3072*n, 3, {1, 1}, {1, 1}));
+        // the attention output projection
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 3072, n, 4096, {1, 1}, {1, 1}));
+    }
 
     // a few rows of a few columns against many rows, batched (the weighted sum over the depth states of Inkling 2)
     for (int64_t m : {1, 3, 8, 33}) {
@@ -16912,6 +16962,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    // the NemoChonk indexer: top 2048 of a cache past the top-k, one prefill ubatch
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {3072, 512, 1, 1}, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2870, 512, 1, 1}, 2048, true));
+    test_cases.emplace_back(new test_top_k_causal({2176, 128, 1, 1}, 2048, 2049));
+    test_cases.emplace_back(new test_top_k_causal({2304, 256, 1, 1}, 2048, 2049));
+    test_cases.emplace_back(new test_top_k_causal({2560, 512, 1, 1}, 2048, 2049));
+    test_cases.emplace_back(new test_top_k_causal({3072, 512, 1, 1}, 2048, 2561));
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
@@ -18307,6 +18364,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 33, 2, 1, type_K));
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
+    }
+    // the NemoChonk indexer: 4 heads, one prefill ubatch over a cache past the top-k
+    for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 3072, 512, 1, 1, type_K));
     }
 
     // Aligned strided views use the fast kernels; unaligned views use the fallback.

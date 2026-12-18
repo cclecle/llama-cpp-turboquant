@@ -232,12 +232,20 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
     if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
-        CUBLAS_CHECK(
-            cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                    ne01, ne11, ne10,
-                    (const float *) alpha, (const float *) src0_ptr, s01,
-                                           (const float *) src1_ptr, s11,
-                    (const float *) beta,  (float       *)  dst_ptr, ldc));
+#if defined(GGML_USE_HIP)
+        // rocBLAS 7.2 returns wrong results for very many columns with a tiny ne10 (seen: ne11 = 600000, ne10 = 3)
+        const int64_t ne11_max = 1 << 18;
+#else
+        const int64_t ne11_max = ne11;
+#endif // defined(GGML_USE_HIP)
+        for (int64_t i11 = 0; i11 < ne11; i11 += ne11_max) {
+            CUBLAS_CHECK(
+                cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, std::min(ne11_max, ne11 - i11), ne10,
+                        (const float *) alpha, (const float *) src0_ptr,           s01,
+                                               (const float *) src1_ptr + i11*s11, s11,
+                        (const float *) beta,  (float       *)  dst_ptr + i11*ldc, ldc));
+        }
     } else if (ne12 == 1 && ne13 == 1) {
         CUBLAS_CHECK(
             cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
