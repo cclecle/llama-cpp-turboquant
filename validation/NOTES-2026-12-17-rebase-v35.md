@@ -25,7 +25,8 @@ Logs on the rig: `/mnt/cache/bench/v31val`.
 
 ## Not taken from upstream 4fd791031..80ca635e1
 - 0c4e8c850 k-pool reserve of a unified cache: the fork has its own sizing (with a partial pool per sequence); conflicts.
-- 1c22f13f1 qwen35moe merged qkv_gate / beta_alpha: changes the 122B tensor layout used by its hot sets; needs its own test.
+- 1c22f13f1 qwen35moe merged qkv_gate / beta_alpha: used only by GGUFs converted with the merge (our 122B UD-Q5_K_M is
+  not), no gain with our files. Comes with the next rebase.
 - The rest: other backends, CI, NVIDIA-only kernels, upstream MoE cache options, other models.
 
 ## FA tensor-split hint (2026-12-18): measured, removed
