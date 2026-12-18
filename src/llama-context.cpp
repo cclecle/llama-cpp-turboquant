@@ -274,8 +274,8 @@ llama_context::llama_context(
             cparams.ctx_other = params.ctx_other;
         }
 
-        // draft reads the concatenated target layer features
-        if (params.ctx_other) {
+        // draft reads the concatenated target layer features (the qwen4exp MTP block and EAGLE-1 have no target layers)
+        if (params.ctx_other && !model.target_layer_ids.empty()) {
             const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
 
             for (const auto id : model.target_layer_ids) {
@@ -942,6 +942,13 @@ llama_context * llama_context::sched_shared_parent() const {
         if (env && atoi(env) == 0) {
             return nullptr;
         }
+    }
+
+    // a meta (tensor split) compute buffer keeps per-graph state: each allocation of one context makes the other rebuild
+    // its graph, which costs more than the memory it saves (two-card decode with MTP drafts: 23 -> 36 ms/step)
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || parent->model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        LLAMA_LOG_INFO("%s: tensor split, not sharing the parent compute buffers\n", __func__);
+        return nullptr;
     }
 
     // pipeline parallelism keeps several copies of the split inputs in flight

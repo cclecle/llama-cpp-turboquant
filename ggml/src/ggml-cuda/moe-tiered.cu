@@ -259,8 +259,8 @@ __global__ void k_moe_cache_plan(const int32_t * __restrict__ ids, const int n_u
 
     int32_t miss   = -1; // a fill candidate
     int32_t cold_e = -1; // a cold miss
-    if (tid < n_routes) {
-        const int32_t e   = ids[(tid / n_used)*ids_s1 + tid % n_used];
+    const int32_t e = tid < n_routes ? ids[(tid / n_used)*ids_s1 + tid % n_used] : -1; // a negative id skips the expert
+    if (e >= 0) {
         if (census != nullptr) {
             atomicAdd(&census[e], 1u);
         }

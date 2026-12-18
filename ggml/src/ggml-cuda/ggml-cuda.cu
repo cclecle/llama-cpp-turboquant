@@ -1066,22 +1066,12 @@ struct ggml_backend_cuda_buffer_context {
 #ifdef GGML_USE_HIP
     // hipMemcpyAsync() from pageable memory keeps the source range mapped for DMA.
     // For mmap() models this can exceed the resident memory limit and hang (ggml-org/llama.cpp#19482).
-    // Stage large uploads through a 2x1 MiB pinned buffer on two streams.
-    // Stream ordering synchronizes each host memcpy with its H2D DMA.
+    // Stage the uploads through two pinned buffers on two streams: the host fills one while the other is copied.
+    // A buffer is filled only after its last copy is done, so each stream holds one copy at most. A queue of one host callback
+    // and one copy per row hangs in the HIP runtime when a tensor has many short rows (tensor split).
 
-    static constexpr size_t staged_memcpy_min_bytes  = 128 * 1024 * 1024;
-    static constexpr size_t staged_memcpy_chunk_size =   1 * 1024 * 1024;
-
-    struct upload_chunk {
-        void       * dst;
-        const void * src;
-        size_t       n;
-    };
-
-    static void upload_memcpy(void * user_data) {
-        auto * c = (upload_chunk *) user_data;
-        memcpy(c->dst, c->src, c->n);
-    }
+    static constexpr size_t staged_memcpy_min_bytes  = 1 * 1024 * 1024;
+    static constexpr size_t staged_memcpy_chunk_size = 4 * 1024 * 1024;
 
     std::mutex   staged_mutex;
     cudaStream_t staged_stream   = nullptr;
@@ -1093,6 +1083,19 @@ struct ggml_backend_cuda_buffer_context {
             size_t row_size, size_t n_rows, cudaStream_t stream) {
         if (row_size == 0 || n_rows == 0) {
             return true;
+        }
+        if (n_rows == 1 || (stride_dst == row_size && stride_src == row_size)) {
+            row_size  *= n_rows;
+            stride_dst = stride_src = row_size;
+            n_rows     = 1;
+        }
+
+        const bool   contiguous     = n_rows == 1 || stride_dst == row_size;
+        const size_t rows_per_chunk = staged_memcpy_chunk_size / row_size; // 0: a row takes several chunks
+
+        // hipMemcpy2DAsync collapses when a pitch is not a multiple of 4
+        if (!contiguous && rows_per_chunk > 1 && (stride_dst % 4 != 0 || row_size % 4 != 0)) {
+            return false;
         }
 
         std::lock_guard<std::mutex> lock(staged_mutex);
@@ -1111,22 +1114,38 @@ struct ggml_backend_cuda_buffer_context {
             }
         }
 
-        const size_t chunk_size     = std::min(row_size, staged_memcpy_chunk_size);
-        const size_t chunks_per_row = (row_size + chunk_size - 1) / chunk_size;
-        std::vector<upload_chunk> chunks;
-        chunks.reserve(n_rows * chunks_per_row);
+        // the second stream does not see the work already queued on the first one
+        CUDA_CHECK(cudaStreamSynchronize(stream));
 
         cudaStream_t strm[2] = { stream, staged_stream };
+        int s = 0;
+        const auto next_buf = [&]() {
+            s ^= 1;
+            CUDA_CHECK(cudaStreamSynchronize(strm[s]));
+            return staged_host_buf + s*staged_memcpy_chunk_size;
+        };
 
-        for (size_t r = 0; r < n_rows; r++) {
-            for (size_t c = 0; c < chunks_per_row; c++) {
-                const size_t nbytes = std::min(chunk_size, row_size - c*chunk_size);
-                const int s = (r*chunks_per_row + c) % 2;
-                char *    h = staged_host_buf + s*chunk_size;
-
-                chunks.push_back({ h, src + r*stride_src + c*chunk_size, nbytes });
-                CUDA_CHECK(cudaLaunchHostFunc(strm[s], upload_memcpy, &chunks.back()));
-                CUDA_CHECK(cudaMemcpyAsync(dst + r*stride_dst + c*chunk_size, h, nbytes, cudaMemcpyHostToDevice, strm[s]));
+        if (rows_per_chunk > 1) {
+            for (size_t r = 0; r < n_rows; r += rows_per_chunk) {
+                const size_t nr = std::min(rows_per_chunk, n_rows - r);
+                char * h = next_buf();
+                for (size_t i = 0; i < nr; i++) {
+                    memcpy(h + i*row_size, src + (r + i)*stride_src, row_size);
+                }
+                if (contiguous) {
+                    CUDA_CHECK(cudaMemcpyAsync(dst + r*stride_dst, h, nr*row_size, cudaMemcpyHostToDevice, strm[s]));
+                } else {
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst + r*stride_dst, stride_dst, h, row_size, row_size, nr, cudaMemcpyHostToDevice, strm[s]));
+                }
+            }
+        } else {
+            for (size_t r = 0; r < n_rows; r++) {
+                for (size_t off = 0; off < row_size; off += staged_memcpy_chunk_size) {
+                    const size_t nbytes = std::min(staged_memcpy_chunk_size, row_size - off);
+                    char * h = next_buf();
+                    memcpy(h, src + r*stride_src + off, nbytes);
+                    CUDA_CHECK(cudaMemcpyAsync(dst + r*stride_dst + off, h, nbytes, cudaMemcpyHostToDevice, strm[s]));
+                }
             }
         }
 

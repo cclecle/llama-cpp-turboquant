@@ -180,6 +180,14 @@ static __global__ void mul_mat_vec_k(
 
     const uint32_t channel_dst = blockIdx.y;
     ggml_cuda_pdl_sync();
+    if (ids && ids[channel_dst] < 0) {
+        // a negative id skips the expert, its rows of the result are zero
+        const uint32_t row = row0 + tid;
+        if (tid < NR && row < nrows_x && row < stride_col_dst) {
+            dst[(size_t) blockIdx.z*stride_sample_dst + (size_t) channel_dst*stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
     const uint32_t channel_x  = ids ? (uint32_t) ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
     const uint32_t channel_y  = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_dst = blockIdx.z;
