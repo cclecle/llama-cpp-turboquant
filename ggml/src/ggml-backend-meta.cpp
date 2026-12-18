@@ -2557,6 +2557,18 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                 }
             }
         } break;
+        case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
+            // not reduced yet (a debug read before the all-reduce): the value is the sum of the partial sums
+            GGML_ASSERT(tensor->type == GGML_TYPE_F32 && offset % sizeof(float) == 0 && size % sizeof(float) == 0);
+            std::vector<float> part(size/sizeof(float));
+            float * out = (float *) data;
+            for (size_t j = 0; j < n_bufs; j++) {
+                ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, j), part.data(), offset, size);
+                for (size_t i = 0; i < part.size(); i++) {
+                    out[i] = j == 0 ? part[i] : out[i] + part[i];
+                }
+            }
+        } break;
         default: {
             GGML_ABORT("fatal error");
         }

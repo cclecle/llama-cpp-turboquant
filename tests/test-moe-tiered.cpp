@@ -5,6 +5,9 @@
 // placements per case: half the experts hot, none hot (layer not listed), all hot.
 //
 // usage: test-moe-tiered [device name, default: the first GPU]
+// TIERED_META=1: the tiered weights on a Meta (tensor split) device over all GPUs, gate and up split by rows, down by
+// columns; compared with one device by NMSE, the sums of the devices are not bit-identical.
+// TIERED_NOGATE=1: experts without a gate tensor, down(relu(up(x))^2).
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -19,7 +22,8 @@
 #include <string>
 #include <vector>
 
-static const int K = 512, N = 256, E = 64, N_USED = 8;
+// TIERED_DIMS=K,N,E,N_USED: other sizes, e.g. 768,2048,512,10 (a row that is no multiple of the matrix row padding)
+static int K = 512, N = 256, E = 64, N_USED = 8;
 
 static ggml_backend_buffer_type_t find_tiered(ggml_backend_dev_t dev) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -34,6 +38,29 @@ static ggml_backend_buffer_type_t find_tiered(ggml_backend_dev_t dev) {
         }
     }
     return nullptr;
+}
+
+static size_t n_meta_devs = 0;
+
+static ggml_backend_meta_split_state split_state_cb(const ggml_tensor * t, void *) {
+    ggml_backend_meta_split_state s;
+    memset(&s, 0, sizeof(s));
+    s.n_segments = 1;
+    s.nr[0]      = 1;
+    const bool up   = strstr(t->name, "ffn_gate_exps") != nullptr || strstr(t->name, "ffn_up_exps") != nullptr;
+    const bool down = strstr(t->name, "ffn_down_exps") != nullptr;
+    if (!up && !down) {
+        s.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+        return s;
+    }
+    s.axis = up ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_0;
+    int64_t low = 0;
+    for (size_t j = 0; j < n_meta_devs; ++j) {
+        const int64_t high = j + 1 == n_meta_devs ? N : (int64_t) (N*(j + 1)/n_meta_devs)/64*64;
+        s.ne[j] = high - low;
+        low     = high;
+    }
+    return s;
 }
 
 // random rows quantized to `type`, [ne0, ne1, ne2]
@@ -85,10 +112,18 @@ static std::vector<float> run(ggml_backend_t backend, const weights & w, const s
     ggml_tensor * idt = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, N_USED, n_tokens);
     ggml_set_input(xt);
     ggml_set_input(idt);
-    ggml_tensor * g   = ggml_mul_mat_id(ctx, w.gate, xt, idt);
     ggml_tensor * u   = ggml_mul_mat_id(ctx, w.up,   xt, idt);
-    ggml_tensor * h   = ggml_swiglu_split(ctx, g, u);
+    ggml_tensor * h   = nullptr;
+    if (getenv("TIERED_NOGATE")) {
+        // experts without a gate: down(relu(up(x))^2)
+        h = ggml_sqr(ctx, ggml_relu(ctx, u));
+    } else {
+        h = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, w.gate, xt, idt), u);
+    }
     ggml_tensor * out = ggml_mul_mat_id(ctx, w.down, h, idt);
+    if (n_meta_devs > 0) {
+        out = ggml_scale(ctx, out, 1.0f); // a consumer: the partial sums of the devices are reduced before it
+    }
     ggml_set_output(out);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
@@ -109,12 +144,20 @@ static std::vector<float> run(ggml_backend_t backend, const weights & w, const s
 }
 
 int main(int argc, char ** argv) {
+    if (const char * dims = getenv("TIERED_DIMS")) {
+        if (sscanf(dims, "%d,%d,%d,%d", &K, &N, &E, &N_USED) != 4) {
+            fprintf(stderr, "bad TIERED_DIMS\n");
+            return 1;
+        }
+    }
     // placements: blk.0 even experts hot, blk.1 not listed (all cold), blk.2 all hot
     const char * hot_path = "test-moe-tiered.hot.txt";
     {
         FILE * f = fopen(hot_path, "w");
         fprintf(f, "# test-moe-tiered\nblk.0");
-        for (int e = 0; e < E; e += 2) {
+        // TIERED_HOT=n: the first n experts hot instead of the even ones
+        const char * hot_n = getenv("TIERED_HOT");
+        for (int e = 0; e < (hot_n ? atoi(hot_n) : E); e += hot_n ? 1 : 2) {
             fprintf(f, " %d", e);
         }
         fprintf(f, "\nblk.2");
@@ -153,7 +196,31 @@ int main(int argc, char ** argv) {
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     ggml_backend_buffer_type_t plain = ggml_backend_dev_buffer_type(dev);
 
-    const ggml_type types[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    ggml_backend_t backend_tiered = backend;
+    if (getenv("TIERED_META")) {
+        std::vector<ggml_backend_dev_t> devs;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU && find_tiered(d)) {
+                devs.push_back(d);
+            }
+        }
+        if (devs.size() < 2) {
+            printf("TIERED_META needs two GPUs with a _TIERED buffer type, skipping\n");
+            return 0;
+        }
+        n_meta_devs = devs.size();
+        ggml_backend_dev_t meta = ggml_backend_meta_device(devs.data(), devs.size(), split_state_cb, nullptr);
+        tiered         = ggml_backend_meta_buffer_type_from_simple(meta, find_tiered(devs[0]));
+        backend_tiered = ggml_backend_dev_init(meta, nullptr);
+        if (!tiered || !backend_tiered) {
+            fprintf(stderr, "no Meta tiered buffer type\n");
+            return 1;
+        }
+        printf("Meta over %zu devices, %s\n", devs.size(), ggml_backend_buft_name(tiered));
+    }
+
+    const ggml_type types[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 };
     const int n_tokens_list[] = { 1, 2, 3, 5, 8, 64, 512 };
     std::mt19937 rng(42);
     int n_fail = 0, n_ok = 0;
@@ -183,8 +250,21 @@ int main(int argc, char ** argv) {
                     }
                 }
                 const auto rp = run(backend, wp, x, ids, n_tokens);
-                const auto rt = run(backend, wt, x, ids, n_tokens);
-                const bool same = rp.size() == rt.size() && memcmp(rp.data(), rt.data(), rp.size()*sizeof(float)) == 0;
+                const auto rt = run(backend_tiered, wt, x, ids, n_tokens);
+                bool same = rp.size() == rt.size();
+                if (same && n_meta_devs == 0) {
+                    same = memcmp(rp.data(), rt.data(), rp.size()*sizeof(float)) == 0;
+                } else if (same) {
+                    double num = 0.0, den = 0.0;
+                    for (size_t i = 0; i < rp.size(); ++i) {
+                        num += ((double) rp[i] - rt[i])*((double) rp[i] - rt[i]);
+                        den += (double) rp[i]*rp[i];
+                    }
+                    same = num <= 1e-4*den;
+                    if (!same) {
+                        printf("    nmse %.3g\n", num/den);
+                    }
+                }
                 bool finite = true;
                 for (float v : rt) {
                     finite = finite && std::isfinite(v);
