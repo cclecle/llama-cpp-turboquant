@@ -84,6 +84,12 @@ static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_te
         return false;
     }
 
+    // one quantized K/V head (MQA): the WMMA kernel needs an F16 copy of the whole visible cache at each call,
+    // the tile kernel reads the cache in place
+    if (K->ne[2] == 1 && (ggml_is_quantized(K->type) || ggml_is_quantized(V->type))) {
+        return false;
+    }
+
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
     return Q->ne[1] >= 2 && Q->ne[1] <= 8 && Q->ne[3] == 1 && Q->ne[0] == 256 && V->ne[0] == 256 &&

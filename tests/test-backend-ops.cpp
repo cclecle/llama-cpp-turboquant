@@ -11770,6 +11770,17 @@ struct test_flash_attn_ext : public test_case {
                         }
                     }
                     ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+                } else if (n_kv_max < 0 && n_kv_max >= -64) {
+                    // a causal prefix, as in a decode or verify step: query q sees the first -n_kv_max + q cells
+                    std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+                    for (int64_t b = 0; b < t->ne[3]; ++b) {
+                        for (int64_t q = 0; q < t->ne[1]; ++q) {
+                            for (int64_t k = 0; k < std::min<int64_t>(t->ne[0], -n_kv_max + q); ++k) {
+                                data[(b*t->ne[1] + q)*t->ne[0] + k] = ggml_fp32_to_fp16(0.0f);
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
                 } else if (n_kv_max != 0) {
                     init_tensor_kq_mask_sparse(t, std::abs(n_kv_max));
                 } else {
@@ -15747,6 +15758,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // very many columns with a tiny ne10: rocBLAS 7.2 SGEMM returns wrong results from about 600000 columns
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 600000, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 5, 600000, 3, {1, 1}, {1, 1}));
+    // the RDNA4 verify band (head 256, 5 to 8 Q heads per K/V head, 2 to 8 queries) on one K/V head, as a tensor split of
+    // 16 Q heads over one K/V head gives each device
+    for (int nr : { 8, 6 }) {
+        for (int kv : { 256, 3072 }) {
+            for (int nb : { 2, 8 }) {
+                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {nr, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                        type_KV, type_KV));
+                    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {nr, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                        type_KV, type_KV, {0, 2, 1, 3}));
+                    for (int64_t n_seen : { -1, -5, -40 }) {
+                        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {nr, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                            type_KV, type_KV, {0, 2, 1, 3}, true, false, n_seen));
+                    }
+                }
+            }
+        }
+    }
     // the NemoChonk indexer projections: few output rows, prefill ubatches
     for (int n : { 128, 256, 512 }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 4,   n, 3072, {1, 1}, {1, 1}));
@@ -18386,6 +18415,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // decode matvecs of a BF16 model with n_embd 3072 (NemoChonk): {rows, cols}, whole and as one of two devices holds them
+    for (auto mk : std::vector<std::array<int64_t, 2>>{
+            {3072, 3072}, {9216, 3072}, {4608, 3072}, {1536, 3072}, {3072, 1536}, {4096, 3072}, {3072, 4096}, {768, 3072}, {3072, 768},
+            {12288, 3072}, {3072, 12288}, {262144, 3072}, {2048, 3072}, {3072, 2048}, {6144, 3072}, {3072, 6144}, {131072, 3072}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

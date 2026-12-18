@@ -1237,32 +1237,49 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
-    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
-
     bool need_f16_K = false;
     bool need_f16_V = false;
 
-    switch (kernel) {
-        case BEST_FATTN_KERNEL_TILE:
-            need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
-            need_f16_V = need_f16_K;
-            break;
-        case BEST_FATTN_KERNEL_MMA_F16:
-        case BEST_FATTN_KERNEL_MLA_PREFILL:
-            need_f16_K = true;
-            need_f16_V = true;
-            break;
-        case BEST_FATTN_KERNEL_MLA_DECODE:
-            // q8_0 K is read in place, V is never read
-            need_f16_K = K->type != GGML_TYPE_Q8_0;
-            break;
-        case BEST_FATTN_KERNEL_VEC: {
-            const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
-            need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
-            need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
-        } break;
-        case BEST_FATTN_KERNEL_NONE:
-            break;
+    const auto add_needs = [&](const ggml_tensor * t) {
+        switch (ggml_cuda_get_best_fattn_kernel(device, t)) {
+            case BEST_FATTN_KERNEL_TILE:
+                if (!ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, t)) {
+                    need_f16_K = true;
+                    need_f16_V = true;
+                }
+                break;
+            case BEST_FATTN_KERNEL_MMA_F16:
+            case BEST_FATTN_KERNEL_MLA_PREFILL:
+                need_f16_K = true;
+                need_f16_V = true;
+                break;
+            case BEST_FATTN_KERNEL_MLA_DECODE:
+                // q8_0 K is read in place, V is never read
+                need_f16_K = need_f16_K || K->type != GGML_TYPE_Q8_0;
+                break;
+            case BEST_FATTN_KERNEL_VEC: {
+                const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
+                need_f16_K = need_f16_K || K->type == GGML_TYPE_F32 || f16_fallback;
+                need_f16_V = need_f16_V || V->type == GGML_TYPE_F32 || f16_fallback;
+            } break;
+            case BEST_FATTN_KERNEL_NONE:
+                break;
+        }
+    };
+
+    add_needs(dst);
+
+    // one K/V head: a tensor split gives each device some of the Q heads over the whole K/V. the op is sized here with
+    // all the heads, the device can take another kernel for its share: reserve the F16 copies if any share needs them
+    if (K->ne[2] == 1 && Q->ne[2] > 1 && Q->ne[3] == 1) {
+        ggml_tensor q_part   = *Q;
+        ggml_tensor dst_part = *dst;
+        dst_part.src[0] = &q_part;
+        for (int64_t n_head = 1; n_head < Q->ne[2] && !(need_f16_K && need_f16_V); n_head++) {
+            q_part.ne[2]   = n_head;
+            dst_part.ne[1] = n_head;
+            add_needs(&dst_part);
+        }
     }
 
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
