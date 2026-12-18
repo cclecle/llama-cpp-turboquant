@@ -674,6 +674,26 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         }
 
+        // NemoChonk: the delta-product layers run mirrored, the MQA layers split the Q heads over one mirrored K/V head
+        if (ud->model->arch == LLM_ARCH_NEMOCHONK) {
+            if (std::regex_match(tensor_name, pattern_kv_cache) || std::regex_match(tensor_name, pattern_kv_weight) ||
+                    std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+            if (tensor_name.compare(0, 4, "blk.") == 0 && hparams.is_recr(std::stoul(tensor_name.substr(4)))) {
+                const std::string name = tensor_name.substr(tensor_name.find('.', 4) + 1);
+                if (name.compare(0, 5, "attn_") == 0 || name.compare(0, 4, "ssm_") == 0) {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
+            }
+            if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
+            }
+        }
+
         // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split
         if (std::regex_match(tensor_name, pattern_idx_cache)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -938,6 +958,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
+        if (ud->model->arch == LLM_ARCH_NEMOCHONK &&
+                (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_attn_out_weight))) {
+            // the K/V head is mirrored, so each device takes whole Q heads
+            GGML_ASSERT(segments.size() == 1);
+            return {std::lcm(blck_size, (int64_t) hparams.n_embd_head_k(il))};
+        }
         if (is_glm5_next && hparams.is_recr(il)) {
             // KDA, each device holds whole heads
             const int64_t head_dim        = hparams.n_embd_head_kda;
@@ -3680,8 +3706,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         if (needs_mem_idx && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
-                            // the indexer cache serves QSA only: a dense MTP block (compress ratio 0) needs none
-                            if (filter_idx && hparams.dsv4_compress_ratios[hparams.n_layer()] > 0) {
+                            // qwen4exp: the indexer cache serves QSA only, a dense MTP block (compress ratio 0) needs none
+                            if (filter_idx && (arch != LLM_ARCH_QWEN4EXP || hparams.dsv4_compress_ratios[hparams.n_layer()] > 0)) {
                                 filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             } else {
                                 filter_idx = nullptr;

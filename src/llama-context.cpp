@@ -378,8 +378,12 @@ llama_context::llama_context(
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
-    cparams.fused_top_k_mask = true;
-    cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+    // LLAMA_FUSED_TOP_K_MASK=0: build the top-k mask from fill, set_rows and add
+    {
+        const char * env = getenv("LLAMA_FUSED_TOP_K_MASK");
+        cparams.fused_top_k_mask = env == nullptr || atoi(env) != 0;
+    }
+    cparams.auto_ftkm = cparams.fused_top_k_mask && hparams.indexer_top_k > 0;
 
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
