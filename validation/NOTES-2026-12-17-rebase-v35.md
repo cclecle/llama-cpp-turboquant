@@ -28,7 +28,18 @@ Logs on the rig: `/mnt/cache/bench/v31val`.
 - 1c22f13f1 qwen35moe merged qkv_gate / beta_alpha: changes the 122B tensor layout used by its hot sets; needs its own test.
 - The rest: other backends, CI, NVIDIA-only kernels, upstream MoE cache options, other models.
 
+## FA tensor-split hint (2026-12-18): measured, removed
+- `ggml_set_fa_tensor_parallel` never fired: it tested `model.n_devices() > 1` (one Meta device), and its reader in fattn.cu
+  (RDNA takes the generic wider ncols2 under -sm tensor) was lost in the v31 rebase. So no release since v30 used it.
+- Fixed both in a candidate tree (count from `get_split_state_ud.n_devices`), A/B v35 / v36 / v36 / v35 with
+  `v36-fatp.sh` (ab.sh greedy, 32k prompt, 1,024 tokens). Only rungs with a GQA ratio that is not a power of two change
+  (`gqa-census.py`): the 27B qwen35 family (6), Flash-Next and Mistral-Medium-3.5 (12).
+  - 27B TurboFable :HQ: prefill 1,953 -> 1,928 t/s (-1.3%) without drafts, 1,905 -> 1,864 (-2.2%) with drafts;
+    with drafts the text changes and acceptance drops (3.59 -> 3.45 tok/step), decode 58.5 -> 56.1 t/s.
+  - Flash-Next :XL: neutral, md5 identical with and without drafts (ms/step within 0.3%).
+  - Mistral-Medium-3.5-128B: prefill +1.5%, decode identical; with drafts 337.4 -> 341.4 ms/step (+1.2%).
+- The 2026-09-14 gain (+6% prefill on 27B) predates the verify band and the sparse paths. Not a win today: the hint
+  (ggml.h / ggml.c / llama-context.cpp) is removed, no behaviour change.
+
 ## Open
-- `ggml_set_fa_tensor_parallel` (llama-context.cpp) tests `model.n_devices() > 1`, but a tensor split model has one Meta device:
-  the HIP FA chooser never sees the split (also in v34). Fixing it changes kernel choices: measure first.
 - Flash-Next :HQ:S loads take 4-7 min while the Qwen4 files are locked (page cache too small, weights read from disk).
