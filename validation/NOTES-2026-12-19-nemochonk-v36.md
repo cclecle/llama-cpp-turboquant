@@ -65,6 +65,20 @@ The greedy text md5 is identical on v36 in every arm below.
 - Full `test-backend-ops` on ROCm0: only the old MUL_MAT f16 n = 2,105,344 failure. `test-llama-archs`: 618 run, 1 failed
   (mistral4 under Meta, NMSE 1.06e-4): seed noise, seeds 1-6 give the same 3.5e-5 .. 9.5e-5 on v35 and v36.
 
+## Deployed rungs (2026-12-19, `/opt/llamacpp-config` 530fdcb, `DUALGPU/NemoChonk-Nano-95B-A7B.ini`)
+All three: c 262144, hot set 43.4 GiB (99.7% of held-out routes), MTP depth 2, mmproj on the CPU, exclusive in the proxy.
+The multi-slot rungs use a unified K/V. `nc-slots.sh`: 2 rounds, every slot busy on a 32k prompt, 1,024 tokens each.
+
+| rung | slots | peak VRAM / card (of 32,624 MiB) | summed decode | per request |
+|---|---|---|---|---|
+| :XL:VISION | 1 | 31,450 | 81 t/s | 81 |
+| :M:VISION | 2 | 31,424 | 80-82 t/s | 50 + 31 |
+| :S:VISION | 4 | 31,557 | 68 t/s | 9-28, a round takes 119-139 s |
+
+- First multi-slot values (c 242144 / hot 42g, c 222144 / hot 41g) peaked at 30,495 / 29,918 MiB: too cautious.
+- Not tested: a full 262k pool on the multi-slot rungs (on :XL a 243k prompt adds about 60 MiB over a 32k one).
+- llamacpp-ha 0.266.0: a family with only vision rungs serves text on them (the family name gave a 404 before).
+
 ## Open
 - Deferred catch-up of the draft context (one draft decode less per step, about 1 ms): touches the server checkpoint paths.
 - Fusing the small GDP kernels around the delta-product kernel (about 15 per layer).
