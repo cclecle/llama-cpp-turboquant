@@ -444,6 +444,64 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+#define CUDA_MUL_MAT_TINY_BLOCK_SIZE 256
+#define CUDA_MUL_MAT_TINY_MAX 8
+
+// dst[m, n] = sum_k a[k, m]*b[k, n] for a tiny a (at most 8 x 8), one thread per column of b
+template <typename T>
+static __global__ void mul_mat_tiny(const T * a, const float * b, float * dst, const int ne00, const int ne01, const int64_t ne11) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= ne11) {
+        return;
+    }
+
+    float bs[CUDA_MUL_MAT_TINY_MAX];
+    for (int k = 0; k < ne00; k++) {
+        bs[k] = b[i*ne00 + k];
+    }
+    for (int m = 0; m < ne01; m++) {
+        float sum = 0.0f;
+        for (int k = 0; k < ne00; k++) {
+            sum += ggml_cuda_cast<float>(a[m*ne00 + k])*bs[k];
+        }
+        dst[i*ne01 + m] = sum;
+    }
+}
+
+// a GEMM library is slow for a tiny weight and very many columns
+static bool ggml_cuda_should_use_mul_mat_tiny(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src0->ne[0] <= CUDA_MUL_MAT_TINY_MAX && src0->ne[1] <= CUDA_MUL_MAT_TINY_MAX && src1->ne[1] >= 1024 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
+}
+
+static void ggml_cuda_mul_mat_tiny(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int     ne00   = src0->ne[0];
+    const int     ne01   = src0->ne[1];
+    const int64_t ne11   = src1->ne[1];
+    const int64_t blocks = (ne11 + CUDA_MUL_MAT_TINY_BLOCK_SIZE - 1) / CUDA_MUL_MAT_TINY_BLOCK_SIZE;
+    const float * b      = (const float *) src1->data;
+    float       * d      = (float *) dst->data;
+    cudaStream_t  stream = ctx.stream();
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            mul_mat_tiny<float><<<blocks, CUDA_MUL_MAT_TINY_BLOCK_SIZE, 0, stream>>>((const float *) src0->data, b, d, ne00, ne01, ne11);
+            break;
+        case GGML_TYPE_F16:
+            mul_mat_tiny<half><<<blocks, CUDA_MUL_MAT_TINY_BLOCK_SIZE, 0, stream>>>((const half *) src0->data, b, d, ne00, ne01, ne11);
+            break;
+        case GGML_TYPE_BF16:
+            mul_mat_tiny<nv_bfloat16><<<blocks, CUDA_MUL_MAT_TINY_BLOCK_SIZE, 0, stream>>>((const nv_bfloat16 *) src0->data, b, d, ne00, ne01, ne11);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -473,6 +531,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    }
+
+    if (!ggml_get_src_scale(dst, 0) && ggml_cuda_should_use_mul_mat_tiny(src0, src1, dst)) {
+        ggml_cuda_mul_mat_tiny(ctx, src0, src1, dst);
+        return false;
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;

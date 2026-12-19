@@ -100,6 +100,8 @@ void ggml_cuda_op_scale_view_silu(ggml_backend_cuda_context & ctx, ggml_tensor *
 
 void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst);
 
+void ggml_cuda_op_hc_mix_write(ggml_backend_cuda_context & ctx, const ggml_tensor * mix, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * u, ggml_tensor * dst);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {

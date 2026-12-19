@@ -15758,6 +15758,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // very many columns with a tiny ne10: rocBLAS 7.2 SGEMM returns wrong results from about 600000 columns
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 600000, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 5, 600000, 3, {1, 1}, {1, 1}));
+    // tiny weight, many columns (hyper-connection read and write)
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1, 4096, 3, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3, 4096, 3, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3, 4096, 1, {1, 1}, {1, 1}));
+    }
     // the RDNA4 verify band (head 256, 5 to 8 Q heads per K/V head, 2 to 8 queries) on one K/V head, as a tensor split of
     // 16 Q heads over one K/V head gives each device
     for (int nr : { 8, 6 }) {

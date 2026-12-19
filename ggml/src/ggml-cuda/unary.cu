@@ -902,6 +902,59 @@ void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, const ggml_te
         dst->ne[0], (int64_t) (gate->nb[1] / sizeof(float)), k);
 }
 
+// dst[s, n] = sum_k mix[k, s]*x[k, n] + w[s]*u[n], one thread per column n (NemoChonk hyper-connection write)
+template <typename T>
+static __global__ void hc_mix_write_kernel(const float * x, const float * u, const T * mix, const T * w, float * dst,
+        const int n_stream, const int64_t n) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= n) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    float xs[8];
+    for (int k = 0; k < n_stream; k++) {
+        xs[k] = x[i*n_stream + k];
+    }
+    const float ui = u[i];
+    for (int s = 0; s < n_stream; s++) {
+        float sum = 0.0f;
+        for (int k = 0; k < n_stream; k++) {
+            sum += ggml_cuda_cast<float>(mix[s*n_stream + k])*xs[k];
+        }
+        dst[i*n_stream + s] = sum + ggml_cuda_cast<float>(w[s])*ui;
+    }
+}
+
+void ggml_cuda_op_hc_mix_write(ggml_backend_cuda_context & ctx, const ggml_tensor * mix, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * u, ggml_tensor * dst) {
+    GGML_ASSERT(mix->ne[0] <= 8 && x->ne[0] == mix->ne[0] && u->ne[1] == x->ne[1] && w->type == mix->type);
+
+    const int64_t n = x->ne[1];
+    const int64_t num_blocks = (n + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream());
+    switch (mix->type) {
+        case GGML_TYPE_F32:
+            ggml_cuda_kernel_launch(hc_mix_write_kernel<float>, launch_params,
+                (const float *) x->data, (const float *) u->data, (const float *) mix->data, (const float *) w->data, (float *) dst->data,
+                (int) mix->ne[0], n);
+            break;
+        case GGML_TYPE_F16:
+            ggml_cuda_kernel_launch(hc_mix_write_kernel<half>, launch_params,
+                (const float *) x->data, (const float *) u->data, (const half *) mix->data, (const half *) w->data, (float *) dst->data,
+                (int) mix->ne[0], n);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_cuda_kernel_launch(hc_mix_write_kernel<nv_bfloat16>, launch_params,
+                (const float *) x->data, (const float *) u->data, (const nv_bfloat16 *) mix->data, (const nv_bfloat16 *) w->data, (float *) dst->data,
+                (int) mix->ne[0], n);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:

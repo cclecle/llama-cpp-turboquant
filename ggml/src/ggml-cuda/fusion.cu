@@ -2088,6 +2088,54 @@ static bool ggml_cuda_match_sigmoid_scale_hc_post(const ggml_cgraph * cgraph, in
         raw->nb[1] % sizeof(float) == 0 && raw->ne[2] == 1 && raw->ne[3] == 1 && ggml_are_same_shape(raw, scale);
 }
 
+// NemoChonk hyper-connection write: MUL_MAT(w [1, S], u [1, N]) -> MUL_MAT(mix [S, S], x [S, N]) -> ADD
+struct ggml_cuda_hc_mix_write_match {
+    const ggml_tensor * mix = nullptr;
+    const ggml_tensor * x   = nullptr;
+    const ggml_tensor * w   = nullptr;
+    const ggml_tensor * u   = nullptr;
+};
+
+static bool ggml_cuda_match_hc_mix_write(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_mix_write_match & m) {
+    if (i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * mm_u = cgraph->nodes[i];
+    const ggml_tensor * mm_x = cgraph->nodes[i + 1];
+    const ggml_tensor * add  = cgraph->nodes[i + 2];
+
+    if (mm_u->op != GGML_OP_MUL_MAT || mm_x->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD) {
+        return false;
+    }
+    if (!((add->src[0] == mm_u && add->src[1] == mm_x) || (add->src[0] == mm_x && add->src[1] == mm_u))) {
+        return false;
+    }
+    if (ggml_get_src_scale(mm_x, 0) || ggml_get_src_scale(mm_u, 0)) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD }, { i + 2 })) {
+        return false;
+    }
+    m.mix = mm_x->src[0];
+    m.x   = mm_x->src[1];
+    m.w   = mm_u->src[0];
+    m.u   = mm_u->src[1];
+
+    const int64_t n_stream = m.mix->ne[0];
+    const int64_t n        = m.x->ne[1];
+    for (const ggml_tensor * t : { m.mix, m.x, m.w, m.u, add }) {
+        const bool is_weight = t == m.mix || t == m.w;
+        if (!ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1 || (is_weight ? t->type != m.mix->type : t->type != GGML_TYPE_F32)) {
+            return false;
+        }
+    }
+    if (m.mix->type != GGML_TYPE_F32 && m.mix->type != GGML_TYPE_F16 && m.mix->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    return n_stream >= 1 && n_stream <= 8 && m.mix->ne[1] == n_stream && m.x->ne[0] == n_stream && m.w->ne[0] == 1 &&
+        m.w->ne[1] == n_stream && m.u->ne[0] == 1 && m.u->ne[1] == n && add->ne[0] == n_stream && add->ne[1] == n;
+}
+
 // qwen4exp shared expert gate: SIGMOID(g [1, T]) -> MUL(b, .) -> ADD(a, .)
 struct ggml_cuda_sigmoid_mul_add_match {
     const ggml_tensor * gate = nullptr;
@@ -2202,8 +2250,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         };
 
         static const int hc_fuse = [] {
-            const char * env = getenv("GGML_CUDA_HC_FUSE"); // bit 0: scale+view+silu, 2: sigmoid+mul+add
-            return env == nullptr ? 7 : atoi(env);
+            const char * env = getenv("GGML_CUDA_HC_FUSE"); // bit 0: scale+view+silu, 2: sigmoid+mul+add, 3: mix write
+            return env == nullptr ? 15 : atoi(env);
         }();
 
         if ((hc_fuse & 1) && node->op == GGML_OP_SCALE && ggml_cuda_match_scale_view_silu(cgraph, i)) {
@@ -2211,6 +2259,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             if (disjoint(unary, node) && disjoint(unary, node->src[0]) &&
                     (node->data == node->src[0]->data || disjoint(node, node->src[0]))) {
                 ggml_cuda_op_scale_view_silu(*cuda_ctx, node, cgraph->nodes[i + 1], unary);
+                return 2;
+            }
+        }
+
+        ggml_cuda_hc_mix_write_match hmw;
+        if ((hc_fuse & 8) && node->op == GGML_OP_MUL_MAT && ggml_cuda_match_hc_mix_write(cgraph, i, hmw)) {
+            ggml_tensor * add = cgraph->nodes[i + 2];
+            if (disjoint(add, hmw.x) && disjoint(add, hmw.u)) {
+                ggml_cuda_op_hc_mix_write(*cuda_ctx, hmw.mix, hmw.x, hmw.w, hmw.u, add);
                 return 2;
             }
         }
@@ -2830,6 +2887,14 @@ void ggml_cuda_fusion_add_alloc_deps(const int device, ggml_cgraph * cgraph, ggm
         if (ggml_cuda_match_sigmoid_scale_hc_post(cgraph, i)) {
             ggml_tensor * raw = cgraph->nodes[i]->src[0];
             params->add_alloc_dep(params->user_data, raw->view_src ? raw->view_src : raw, cgraph->nodes[i + 2]);
+        }
+        {
+            ggml_cuda_hc_mix_write_match hmw;
+            if (ggml_cuda_match_hc_mix_write(cgraph, i, hmw)) {
+                const ggml_tensor * u = hmw.u->view_src ? hmw.u->view_src : hmw.u;
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(hmw.x), cgraph->nodes[i + 2]);
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(u), cgraph->nodes[i + 2]);
+            }
         }
         {
             ggml_cuda_sigmoid_mul_add_match sma;
