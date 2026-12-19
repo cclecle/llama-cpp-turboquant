@@ -5647,6 +5647,20 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
     return (enum ggml_prec) prec_i32;
 }
 
+// the last op_params slot of a view / reshape / cont, which do not use it: dim + 1, 0 without a hint
+void ggml_set_split_dim_hint(struct ggml_tensor * a, int dim) {
+    GGML_ASSERT(a->op == GGML_OP_VIEW || a->op == GGML_OP_RESHAPE || a->op == GGML_OP_CONT);
+    GGML_ASSERT(dim >= -1 && dim < GGML_MAX_DIMS);
+    a->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = dim + 1;
+}
+
+int ggml_get_split_dim_hint(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_VIEW && a->op != GGML_OP_RESHAPE && a->op != GGML_OP_CONT) {
+        return -1;
+    }
+    return a->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] - 1;
+}
+
 void ggml_flash_attn_ext_set_n_kv_max(
         struct ggml_tensor * a,
         int32_t              n_kv_max) {

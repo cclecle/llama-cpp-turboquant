@@ -366,14 +366,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
 
+    // the groups are dimension 1 of each part, of beta and of the output: a tensor split is by groups
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
-        return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
+        auto * p = ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
                 width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+        ggml_set_split_dim_hint(p, 1);
+        return p;
     };
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
     auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
+    beta = ggml_reshape_4d(ctx0, beta, 1, h, t*r, s);
+    ggml_set_split_dim_hint(beta, 1);
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {
@@ -393,8 +398,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
+            beta, state, il, r);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+    ggml_set_split_dim_hint(out, 1);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);

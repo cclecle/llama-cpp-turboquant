@@ -36,6 +36,7 @@
 #include <map>
 #include <numeric>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -642,6 +643,35 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {axis, tensor_axis_0, il, rotation};
     };
 
+    // NemoChonk: the name of a tensor of a delta-product layer without its "blk.N." (a state cache keeps its name), else empty
+    // LLAMA_NEMOCHONK_GDP_SPLIT=0: those layers run mirrored on every device
+    static const bool nemochonk_gdp_split_off = getenv("LLAMA_NEMOCHONK_GDP_SPLIT") != nullptr && atoi(getenv("LLAMA_NEMOCHONK_GDP_SPLIT")) == 0;
+    // the conv kernels take blocks of 128 channels: a device holds a multiple of this number of groups
+    auto nemochonk_gdp_unit = [&]() -> int64_t {
+        const int64_t n_ch = hparams.ssm_d_state + hparams.ssm_householder_count*(hparams.ssm_d_state + hparams.ssm_d_inner/hparams.ssm_n_group);
+        return 128 / std::gcd(n_ch, int64_t(128));
+    };
+    auto nemochonk_gdp_name = [&]() -> std::string {
+        if (ud->model->arch != LLM_ARCH_NEMOCHONK) {
+            return "";
+        }
+        if (std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache) ||
+                std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
+                std::regex_match(tensor_name, pattern_spgb_cache)) {
+            return tensor_name.substr(0, tensor_name.find("_l"));
+        }
+        if (tensor_name.compare(0, 4, "blk.") != 0 || std::stoul(tensor_name.substr(4)) >= hparams.n_layer_all ||
+                !hparams.is_recr(std::stoul(tensor_name.substr(4)))) {
+            return "";
+        }
+        const std::string name = tensor_name.substr(tensor_name.find('.', 4) + 1);
+        static const std::set<std::string> names = {
+            "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight", "ssm_conv1d.weight",
+            "ssm_alpha.weight", "ssm_beta.weight", "ssm_a.weight", "ssm_dt.bias", "ssm_norm.weight",
+        };
+        return names.count(name) ? name : "";
+    };
+
     auto get_tensor_config = [&]() -> tensor_config {
         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
@@ -694,20 +724,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         }
 
-        // NemoChonk: the delta-product layers run mirrored, the MQA layers split the Q heads over one mirrored K/V head
+        // NemoChonk: the delta-product layers split by groups, the MQA layers split the Q heads over one mirrored K/V head
         if (ud->model->arch == LLM_ARCH_NEMOCHONK) {
-            if (std::regex_match(tensor_name, pattern_kv_cache) || std::regex_match(tensor_name, pattern_kv_weight) ||
-                    std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache) ||
-                    std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
-                    std::regex_match(tensor_name, pattern_spgb_cache)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-            }
-            if (tensor_name.compare(0, 4, "blk.") == 0 && std::stoul(tensor_name.substr(4)) < hparams.n_layer_all &&
-                    hparams.is_recr(std::stoul(tensor_name.substr(4)))) {
-                const std::string name = tensor_name.substr(tensor_name.find('.', 4) + 1);
-                if (name.compare(0, 5, "attn_") == 0 || name.compare(0, 4, "ssm_") == 0) {
+            const std::string gdp = nemochonk_gdp_name();
+            if (!gdp.empty()) {
+                // too few groups for every device: mirrored
+                if (nemochonk_gdp_split_off || hparams.ssm_n_group < nemochonk_gdp_unit()*(int64_t) ud->n_devices) {
                     return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                 }
+                if (gdp == "attn_q.weight" || gdp == "attn_k.weight" || gdp == "attn_v.weight" || gdp == "attn_gate.weight" ||
+                        gdp == "ssm_alpha.weight" || gdp == "ssm_beta.weight" || gdp == "ssm_conv1d.weight") {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+                }
+                // attn_output, the per-group vectors and the state caches
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_kv_cache) || std::regex_match(tensor_name, pattern_kv_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
@@ -846,6 +879,41 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (!nemochonk_gdp_name().empty()) {
+            // h groups; per token one q, then r steps of k, then r steps of v, each a block of all groups
+            const std::string gdp = nemochonk_gdp_name();
+            const int64_t  h  = hparams.ssm_n_group;
+            const int64_t  d  = hparams.ssm_d_state;
+            const int64_t  v  = hparams.ssm_d_inner / h;
+            const uint32_t r  = hparams.ssm_householder_count;
+            const int64_t  nc = hparams.ssm_d_conv - 1;
+            const int64_t  ne = tensor->ne[axis];
+            if (gdp == "attn_q.weight")     { return {{h*d, 1}}; }
+            if (gdp == "attn_k.weight")     { return {{h*d, r}}; }
+            if (gdp == "attn_v.weight")     { return {{h*v, r}}; }
+            if (gdp == "ssm_beta.weight")   { return {{h, r}}; }
+            if (gdp == "ssm_conv1d.weight") { return {{h*d, 1 + r}, {h*v, r}}; }
+            if (gdp == "cache_r") {
+                const int64_t n_ch = h*(d + r*(d + v));
+                if (ne == n_ch*nc) {
+                    // the conv window of each channel
+                    return {{h*d*nc, 1 + r}, {h*v*nc, r}};
+                }
+                // replay: [channels, window + pending], every column is a q, k, v block
+                GGML_ASSERT(ne % n_ch == 0 && 2*(ne/n_ch) <= 16);
+                std::vector<std::pair<int64_t, uint32_t>> segments;
+                for (int64_t c = 0; c < ne/n_ch; c++) {
+                    segments.push_back({h*d, 1 + r});
+                    segments.push_back({h*v, r});
+                }
+                return segments;
+            }
+            if (gdp == "cache_s")    { return {{h*d*d, uint32_t(ne/(h*d*d))}}; }
+            if (gdp == "cache_spk" || gdp == "cache_spv") { GGML_ASSERT(ne % (h*d) == 0); return {{h*d, uint32_t(ne/(h*d))}}; }
+            if (gdp == "cache_spgb") { GGML_ASSERT(ne % h == 0); return {{h, uint32_t(ne/h)}}; }
+            // attn_gate, attn_output, ssm_norm: [v, h]; ssm_alpha, ssm_a, ssm_dt: [h]
+            return {{ne, 1}};
+        }
         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
             // the conv state holds the q, k and v windows one after the other
             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
@@ -981,6 +1049,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
+        if (!nemochonk_gdp_name().empty()) {
+            // whole groups on each device: every segment is cut at the same group boundary
+            const int64_t h = hparams.ssm_n_group;
+            const int64_t v = hparams.ssm_d_inner / h;
+            // groups per unit: attn_output is cut along its quant blocks, the conv along its blocks of channels
+            const int64_t g = std::lcm(std::lcm(blck_size, v) / v, nemochonk_gdp_unit());
+            std::vector<int64_t> granularity;
+            for (const auto & seg : segments) {
+                if (seg.first % h != 0) {
+                    GGML_ABORT("%s: segment of %lld in %s is not a multiple of the %lld groups", __func__, (long long) seg.first, tensor_name.c_str(), (long long) h);
+                }
+                granularity.push_back(g*(seg.first/h));
+            }
+            return granularity;
+        }
         if (ud->model->arch == LLM_ARCH_NEMOCHONK &&
                 (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_attn_out_weight))) {
             // the K/V head is mirrored, so each device takes whole Q heads

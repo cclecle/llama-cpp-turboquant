@@ -2327,6 +2327,11 @@ extern "C" {
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 
+    // Hint for a backend that splits tensors across devices: this view or reshape of a split tensor carries the split in
+    // dimension dim (when the layout alone does not tell, e.g. heads inside the steps of a token). -1: no hint.
+    GGML_API void ggml_set_split_dim_hint(struct ggml_tensor * a, int dim);
+    GGML_API int  ggml_get_split_dim_hint(const struct ggml_tensor * a);
+
     // Use finite mask entries as a sparse K/V set. Set 0 to disable.
     // n_kv_max must bound the number of finite entries in every mask row.
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(

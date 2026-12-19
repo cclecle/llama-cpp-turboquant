@@ -839,8 +839,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return handle_generic(src_ss, /*scalar_only =*/ false);
     };
 
+    // the graph names the dimension of a view / reshape that carries the split of its source (ggml_set_split_dim_hint)
+    auto hinted = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> bool {
+        return ggml_get_split_dim_hint(tensor) >= 0 && src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS;
+    };
+
     auto handle_concat = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         const ggml_backend_meta_split_axis concat_axis = ggml_backend_meta_split_axis(ggml_get_op_params_i32(tensor, 0));
+        // both split along the concat axis: each device concatenates its slices, the result is split the same way
+        if (src_ss[0].axis == concat_axis && src_ss[1].axis == concat_axis && concat_axis >= 0 && concat_axis < GGML_MAX_DIMS) {
+            return {concat_axis, {0}, {1}, 1};
+        }
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis >= 0 && src_ss[1].axis < GGML_MAX_DIMS) {
             GGML_ASSERT(concat_axis != src_ss[1].axis);
             return src_ss[1];
@@ -1446,10 +1455,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             } break;
             case GGML_OP_CONT:
             case GGML_OP_RESHAPE: {
-                split_state = handle_reshape(src_ss);
+                split_state = hinted(src_ss) ? ggml_backend_meta_split_state{ggml_backend_meta_split_axis(ggml_get_split_dim_hint(tensor)), {0}, {1}, 1} :
+                    handle_reshape(src_ss);
             } break;
             case GGML_OP_VIEW: {
-                split_state = handle_view(src_ss);
+                split_state = hinted(src_ss) ? ggml_backend_meta_split_state{ggml_backend_meta_split_axis(ggml_get_split_dim_hint(tensor)), {0}, {1}, 1} :
+                    handle_view(src_ss);
             } break;
             case GGML_OP_PERMUTE: {
                 split_state = handle_permute(src_ss);

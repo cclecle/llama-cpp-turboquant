@@ -165,8 +165,13 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     // channels first: [window | pending], the histories of a row one after the other
     ggml_tensor * hist = nullptr;
+    // a delta-product layer has q, k and v parts of other widths per group in a column: name the split dimension
+    const bool hint_channels = hparams.ssm_householder_count > 0;
     if (n_blk == 1) {
         hist = ggml_reshape_3d(ctx0, hist_rows, channels, n_hist, n_seqs);
+        if (hint_channels) {
+            ggml_set_split_dim_hint(hist, 0);
+        }
     } else {
         hist = ggml_reshape_4d(ctx0, hist_rows, channels, n_hist, n_blk, n_seqs);
         hist = ggml_view_3d(ctx0, hist, channels, n_hist, n_seqs, hist->nb[1], hist->nb[3], blk*hist->nb[2]);
@@ -190,6 +195,9 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
     // the rows as [channels, n_blk*n_hist, cells], so that the view of the ubatch cells keeps their strides (-sm tensor)
     ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_blk*n_hist, conv_states_all->ne[1]);
+    if (hint_channels) {
+        ggml_set_split_dim_hint(hist_all, 0);
+    }
     ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
             kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, hist_dst));
