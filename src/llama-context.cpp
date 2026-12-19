@@ -193,7 +193,9 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
-    if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
+    // LLAMA_RS_ROLLBACK=0: no recurrent rollback, a rejected draft restores a checkpoint (to tell a rollback error from the rest)
+    const bool rs_rollback_off = getenv("LLAMA_RS_ROLLBACK") != nullptr && atoi(getenv("LLAMA_RS_ROLLBACK")) == 0;
+    if (cparams.n_rs_seq > 0 && (rs_rollback_off || !llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;

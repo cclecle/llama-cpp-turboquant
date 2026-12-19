@@ -1222,7 +1222,8 @@ static bool check_causal_attn_toggle(
 static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
     const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens    = tokens.size();
-    const uint32_t n_draft_max = 2;
+    // TEST_N_DRAFT_MAX: a deeper rejected draft
+    const uint32_t n_draft_max = getenv("TEST_N_DRAFT_MAX") ? (uint32_t) atoi(getenv("TEST_N_DRAFT_MAX")) : 2;
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx           = 0;
@@ -1739,7 +1740,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                        // NemoChonk: the recurrent layers run mirrored under a tensor split, the rollback is checked there too
+                        if (((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) ||
+                                arch == LLM_ARCH_NEMOCHONK) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {

@@ -697,7 +697,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // NemoChonk: the delta-product layers run mirrored, the MQA layers split the Q heads over one mirrored K/V head
         if (ud->model->arch == LLM_ARCH_NEMOCHONK) {
             if (std::regex_match(tensor_name, pattern_kv_cache) || std::regex_match(tensor_name, pattern_kv_weight) ||
-                    std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache)) {
+                    std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache) ||
+                    std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
+                    std::regex_match(tensor_name, pattern_spgb_cache)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             if (tensor_name.compare(0, 4, "blk.") == 0 && std::stoul(tensor_name.substr(4)) < hparams.n_layer_all &&
