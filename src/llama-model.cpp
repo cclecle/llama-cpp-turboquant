@@ -458,6 +458,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         const size_t pos = tensor_name.find("_l", 6);
         if (pos != std::string::npos && pos + 2 < tensor_name.size() && isdigit((unsigned char) tensor_name[pos + 2]) &&
                 std::stoul(tensor_name.substr(pos + 2)) >= hparams.n_layer_all) {
+            if (ud->model->arch == LLM_ARCH_NEMOCHONK) {
+                // the caches of the MTP block of a draft GGUF: one K/V head and the indexer keys, mirrored like the target's
+                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            }
             return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
     }
@@ -490,6 +494,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     // mirrored to match them - splitting attn_output or the KV cache alone makes set_rows write a
     // mirrored K into a split cache. An EAGLE draft is two layers, so the duplicated work is noise.
     const bool is_mla_eagle = ud->model->arch == LLM_ARCH_EAGLE && hparams.n_lora_kv > 0;
+
+    // NemoChonk: the MTP block of a separate draft GGUF is loaded on this device with a layer index the target does not
+    // have. It is an attention and MoE layer: give it the layout of the last such layer.
+    uint32_t il_extra = UINT32_MAX;
+    if (ud->model->arch == LLM_ARCH_NEMOCHONK) {
+        for (uint32_t i = 0; i < hparams.n_layer_all; i++) {
+            if (!hparams.is_recr(i) && hparams.n_ff_exp(i) > 0) {
+                il_extra = i;
+            }
+        }
+    }
 
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
@@ -595,6 +610,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             GGML_ASSERT(length_prefix != std::string::npos);
             prefix = tensor_name.substr(0, length_prefix + 1);
             il = std::stoull(tensor_name.substr(4, length_prefix));
+            if (il >= hparams.n_layer_all && il_extra != UINT32_MAX) {
+                // the reference tensors of the split come from that layer too, the block has the same shapes
+                il     = il_extra;
+                prefix = "blk." + std::to_string(il) + ".";
+            }
             const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
             if (is_attn && ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
                 // the assistant reads the KV of the last target layer with own KV and the same SWA type, see get_il_eff_kv
@@ -680,7 +700,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
-            if (tensor_name.compare(0, 4, "blk.") == 0 && hparams.is_recr(std::stoul(tensor_name.substr(4)))) {
+            if (tensor_name.compare(0, 4, "blk.") == 0 && std::stoul(tensor_name.substr(4)) < hparams.n_layer_all &&
+                    hparams.is_recr(std::stoul(tensor_name.substr(4)))) {
                 const std::string name = tensor_name.substr(tensor_name.find('.', 4) + 1);
                 if (name.compare(0, 5, "attn_") == 0 || name.compare(0, 4, "ssm_") == 0) {
                     return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);

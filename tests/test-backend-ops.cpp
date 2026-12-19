@@ -18422,6 +18422,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             {12288, 3072}, {3072, 12288}, {262144, 3072}, {2048, 3072}, {3072, 2048}, {6144, 3072}, {3072, 6144}, {131072, 3072}}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
     }
+    // the same for the 2 to 8 tokens of a verify batch
+    for (auto mk : std::vector<std::array<int64_t, 2>>{ {9216, 3072}, {4608, 3072}, {4096, 3072}, {3072, 4096}, {1536, 3072}, {131072, 3072} }) {
+        for (int n : { 2, 3, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
+        }
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
